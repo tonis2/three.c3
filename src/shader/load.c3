@@ -61,6 +61,9 @@ const char[*] EMBED_SKINNING_SHADY        = $embed("../../shaders/skinning.shady
 const char[*] EMBED_SKIN_SHADY            = $embed("../../shaders/skin.shady");
 const char[*] EMBED_SKIN_MATH_SHADY       = $embed("../../shaders/skin_math.shady");
 const char[*] EMBED_CLUSTER_SHADY         = $embed("../../shaders/cluster.shady");
+const char[*] EMBED_CULL_COMMON_SHADY     = $embed("../../shaders/cull_common.shady");
+const char[*] EMBED_CULL_CLUSTERS_SHADY   = $embed("../../shaders/cull_clusters.shady");
+const char[*] EMBED_CULL_INSTANCES_SHADY  = $embed("../../shaders/cull_instances.shady");
 const char[*] EMBED_SHADOW_SHADY          = $embed("../../shaders/shadow.shady");
 const char[*] EMBED_SHADOW_CUTOUT_SHADY   = $embed("../../shaders/shadow_cutout.shady");
 const char[*] EMBED_POST_SHADY            = $embed("../../shaders/post.shady");
@@ -97,6 +100,9 @@ enum ShaderFile : int (String name, String text)
 	SKIN_SHADY           { "skin.shady", EMBED_SKIN_SHADY },
 	SKIN_MATH_SHADY      { "skin_math.shady", EMBED_SKIN_MATH_SHADY },
 	CLUSTER_SHADY        { "cluster.shady", EMBED_CLUSTER_SHADY },
+	CULL_COMMON_SHADY    { "cull_common.shady", EMBED_CULL_COMMON_SHADY },
+	CULL_CLUSTERS_SHADY  { "cull_clusters.shady", EMBED_CULL_CLUSTERS_SHADY },
+	CULL_INSTANCES_SHADY { "cull_instances.shady", EMBED_CULL_INSTANCES_SHADY },
 	SHADOW_SHADY         { "shadow.shady", EMBED_SHADOW_SHADY },
 	SHADOW_CUTOUT_SHADY  { "shadow_cutout.shady", EMBED_SHADOW_CUTOUT_SHADY },
 	POST_SHADY           { "post.shady", EMBED_POST_SHADY },

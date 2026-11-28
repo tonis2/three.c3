@@ -705,14 +705,83 @@ struct ClusterPush
 	float far_plane;
 }
 
+<*
+ Frame-wide camera, cull-volume, and software occlusion pyramid state read by GPU
+ compute culling passes (`shaders/cull_clusters.shady` and `shaders/cull_instances.shady`).
+*>
+struct CullFrame
+{
+	Vec4[6] planes0;
+	Vec4[6] planes1;
+	Matrix4f vp0;
+	Matrix4f vp1;
+	float[4] eye0;
+	float[4] eye1;
+	Vec4[MAX_CULL_VOLUMES] vol_center;
+	Vec4[MAX_CULL_VOLUMES] vol_params;
+	float* occ_pyramid;
+	uint view_count;
+	uint occ_view_count;
+	uint _pad0;
+	uint _pad1;
+}
+
+struct CullClusterPush
+{
+	CullFrame* frame;
+	MeshCluster* clusters;
+	uint* src_indices;
+	uint* dst_indices;
+	uint* indirect_cmd;
+	Instance* instance;
+	uint* culled_counter;
+	uint cluster_count;
+	uint flags;
+	uint vol_slot;
+	float margin;
+}
+
+struct CullInstancePush
+{
+	CullFrame* frame;
+	Instance* src_instances;
+	Instance* dst_instances;
+	uint* indirect_cmd;
+	uint* culled_counter;
+	float[4] local_sphere;
+	float[4] density_params;
+	float[4] map_turn;
+	uint instance_count;
+	uint flags;
+	uint vol_slot;
+	uint _pad0;
+}
+
 const PushFieldLayout[*] CLUSTER_PUSH_FIELDS = {
 	{ "lights", 0, 8 }, { "counts", 8, 8 }, { "indices", 16, 8 }, { "overflow", 24, 8 },
 	{ "view_projection", 32, 64 }, { "light_count", 96, 4 },
 	{ "camera_near", 100, 16 }, { "far_plane", 116, 4 },
 };
 
+const PushFieldLayout[*] CULL_CLUSTER_PUSH_FIELDS = {
+	{ "frame", 0, 8 }, { "clusters", 8, 8 }, { "src_indices", 16, 8 }, { "dst_indices", 24, 8 },
+	{ "indirect_cmd", 32, 8 }, { "instance", 40, 8 }, { "culled_counter", 48, 8 },
+	{ "cluster_count", 56, 4 }, { "flags", 60, 4 }, { "vol_slot", 64, 4 }, { "margin", 68, 4 },
+};
+
+const PushFieldLayout[*] CULL_INSTANCE_PUSH_FIELDS = {
+	{ "frame", 0, 8 }, { "src_instances", 8, 8 }, { "dst_instances", 16, 8 },
+	{ "indirect_cmd", 24, 8 }, { "culled_counter", 32, 8 },
+	{ "local_sphere", 40, 16 }, { "density_params", 56, 16 }, { "map_turn", 72, 16 },
+	{ "instance_count", 88, 4 }, { "flags", 92, 4 }, { "vol_slot", 96, 4 }, { "_pad0", 100, 4 },
+};
+
 $assert ClusterPush::size <= PUSH_BUDGET : "the cluster push block outgrew the 128 bytes every device must offer";
 $assert @layout_matches(ClusterPush, CLUSTER_PUSH_FIELDS) : "ClusterPush no longer lays out the way CLUSTER_PUSH_FIELDS says";
+$assert CullClusterPush::size <= PUSH_BUDGET : "CullClusterPush outgrew 128 bytes";
+$assert @layout_matches(CullClusterPush, CULL_CLUSTER_PUSH_FIELDS) : "CullClusterPush layout mismatch";
+$assert CullInstancePush::size <= PUSH_BUDGET : "CullInstancePush outgrew 128 bytes";
+$assert @layout_matches(CullInstancePush, CULL_INSTANCE_PUSH_FIELDS) : "CullInstancePush layout mismatch";
 $assert SkinPush::size <= PUSH_BUDGET : "the skinning push block outgrew the 128 bytes every device must offer";
 
 const PushFieldLayout[*] SKIN_PUSH_FIELDS = {
@@ -2110,6 +2179,16 @@ fn SkinPipeline? SkinPipeline.init(&self, Gpu* gpu, ShaderModule* mod)
 fn SkinPipeline? SkinPipeline.init_cluster(&self, Gpu* gpu, ShaderModule* mod)
 {
 	return self.init_compute(gpu, mod, CLUSTER_ENTRIES[..], CLUSTER_PUSH_FIELDS[..]);
+}
+
+fn SkinPipeline? SkinPipeline.init_cull_clusters(&self, Gpu* gpu, ShaderModule* mod)
+{
+	return self.init_compute(gpu, mod, CLUSTER_ENTRIES[..], CULL_CLUSTER_PUSH_FIELDS[..]);
+}
+
+fn SkinPipeline? SkinPipeline.init_cull_instances(&self, Gpu* gpu, ShaderModule* mod)
+{
+	return self.init_compute(gpu, mod, CLUSTER_ENTRIES[..], CULL_INSTANCE_PUSH_FIELDS[..]);
 }
 
 fn SkinPipeline? SkinPipeline.init_compute(&self, Gpu* gpu, ShaderModule* mod,

@@ -1,0 +1,91 @@
+// Compute instance culling and deterministic density thinning pass (`src/shader/cull.c3`).
+//
+// One invocation per instance: tests CullVolume, stereo frustums, 128x64 software
+// occluder Hi-Z pyramid, and optional deterministic density thinning (matching
+// `noise.shady`'s `hash21`). Surviving `Instance` records are compacted into a
+// device-local buffer and counted in `VkDrawIndexedIndirectCommand.instanceCount`.
+
+import "noise.shady";
+import "cull_common.shady";
+
+const uint CULL_INST_SKIP_OCC     = 1u;
+const uint CULL_INST_TILE_DENSITY = 2u;
+const uint CULL_INST_USE_DENSITY  = 4u;
+
+struct ComputeIn
+{
+	uint3 thread @builtin(global_invocation_id);
+}
+
+fn void computeMain(ComputeIn input) @compute @threads(64, 1, 1)
+{
+	uint iid = input.thread.x;
+	if (iid >= push.instance_count) return;
+
+	float4x4 model = push.src_instances[iid].model;
+	float3 origin = model[3].xyz;
+
+	if ((push.flags & CULL_INST_USE_DENSITY) != 0u)
+	{
+		float density = push.density_params.x;
+		if (density <= 0.0)
+		{
+			InterlockedAdd(push.culled_counter[0], 1u);
+			return;
+		}
+		if (density < 1.0)
+		{
+			float2 coord;
+			if ((push.flags & CULL_INST_TILE_DENSITY) != 0u)
+			{
+				float3 d = origin - float3(push.density_params.y, push.map_turn.w, push.density_params.z);
+				float c = push.map_turn.x;
+				float sn = push.map_turn.y;
+				coord = float2(d.x * c - d.z * sn, d.x * sn + d.z * c) * push.map_turn.z;
+			}
+			else
+			{
+				coord = origin.xz;
+			}
+			float seed = hash21(floor(coord * 8.0));
+			float zseed = frac(seed * 7.13 + 0.37);
+			if (zseed >= density)
+			{
+				InterlockedAdd(push.culled_counter[0], 1u);
+				return;
+			}
+		}
+	}
+
+	float3 world_center = model[0].xyz * push.local_sphere.x + model[1].xyz * push.local_sphere.y
+		+ model[2].xyz * push.local_sphere.z + origin;
+	float max_scale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));
+	float world_radius = push.local_sphere.w * max_scale;
+
+	bool keep = true;
+	if (keep && !sphere_in_volume(push.frame, push.vol_slot, world_center, world_radius)) keep = false;
+	if (keep && !sphere_in_frustum(push.frame, world_center, world_radius)) keep = false;
+	if (keep && (push.flags & CULL_INST_SKIP_OCC) == 0u)
+	{
+		if (sphere_occluded(push.frame, world_center, world_radius)) keep = false;
+	}
+
+	if (!keep)
+	{
+		InterlockedAdd(push.culled_counter[0], 1u);
+		return;
+	}
+
+	uint dst = InterlockedAdd(push.indirect_cmd[1], 1u);
+
+	// Copy field-by-field rather than whole-struct assignment, which Adreno misreads under scalar layout.
+	push.dst_instances[dst].model     = model;
+	push.dst_instances[dst].normal    = push.src_instances[iid].normal;
+	push.dst_instances[dst].color     = push.src_instances[iid].color;
+	push.dst_instances[dst].variant   = push.src_instances[iid].variant;
+	push.dst_instances[dst].pose      = push.src_instances[iid].pose;
+	push.dst_instances[dst].pose_next = push.src_instances[iid].pose_next;
+	push.dst_instances[dst].pose_t    = push.src_instances[iid].pose_t;
+	push.dst_instances[dst].morph     = push.src_instances[iid].morph;
+	push.dst_instances[dst].lightmap  = push.src_instances[iid].lightmap;
+}

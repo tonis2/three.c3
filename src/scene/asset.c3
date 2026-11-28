@@ -294,6 +294,11 @@ struct GpuMesh
 	// majority of files, which carry none.
 	vk::Memory morph;
 	vk::Memory indices;
+	// Spatial 64-triangle clusters for GPU compute sub-object culling (empty below MESH_CLUSTER_MIN_TRIS).
+	vk::Memory clusters;
+	uint cluster_count;
+	// Local bounding sphere `{ cx, cy, cz, r }` for GPU compute instance culling.
+	float[4] bounding_sphere;
 	uint vertex_count;
 	uint index_count;
 	// True when `indices` holds `ushort` values instead of `uint`.
@@ -1377,6 +1382,7 @@ fn usz Assets.geometry_bytes(&self)
 			total += (usz)(mesh.positions.size + mesh.normals.size + mesh.uvs.size);
 			total += (usz)(mesh.colors.size + mesh.tangents.size + mesh.joints.size + mesh.weights.size);
 			total += (usz)mesh.indices.size;
+			total += (usz)mesh.clusters.size;
 			total += Vec3::size * mesh.hull_positions.len;
 			total += collision::Triangle::size * mesh.hull_triangles.len;
 		}
@@ -5463,6 +5469,7 @@ fn void GpuMesh.release_device(&self, Gpu* gpu)
 	{
 		gpu.retire_memory(self.positions);
 		gpu.retire_memory(self.indices);
+		gpu.retire_memory(self.clusters);
 		gpu.retire_memory(self.normals);
 		gpu.retire_memory(self.uvs);
 		gpu.retire_memory(self.lightmap_uvs);
@@ -5474,6 +5481,9 @@ fn void GpuMesh.release_device(&self, Gpu* gpu)
 	}
 	self.positions = { };
 	self.indices = { };
+	self.clusters = { };
+	self.cluster_count = 0;
+	self.bounding_sphere = { 0, 0, 0, 0 };
 	self.short_indices = false;
 	self.normals = { };
 	self.uvs = { };

@@ -48,7 +48,12 @@ topic. It is an Object3D, so moving it moves everything.
 - `collisionOnly` — the same: a root draws nothing and is queried by nothing
 - `blocks` — the same: set it on the meshes
 - `cullExempt` — true opts this subtree out of any ancestor's cull volume
+- `cullDistance` — maximum camera distance in metres before camera culling (0 = unlimited)
+- `shadowCullDistance` — maximum camera distance in metres for off-camera shadow casters (0 = unlimited)
+- `occluder` — true when this object contributes a solid occluder to software occlusion culling
 - `lodBias` — multiplier on projected screen-size LOD selection, default 1
+- `occlusionCulling` — enable or disable stereo-safe software occluder culling (default true)
+- `gpuCulling` — enable or disable GPU compute cluster and instance culling (default true)
 
 ### Methods
 
@@ -67,6 +72,8 @@ topic. It is an Object3D, so moving it moves everything.
 - `boundingBox()`
 - `setCullVolume(options)` — anchor a sphere or cylinder cull volume on this scene
 - `clearCullVolume()` — remove the cull volume anchored on this scene
+- `setOccluder(options)` — mark this node as a conservative software box or mesh occluder
+- `clearOccluder()` — remove any software occluder attached to this node
 - `setLods(baseMesh, levels)` — register projected-size LOD levels for a mesh in this scene
 - `clearLods(baseMesh)` — clear LOD levels for a mesh in this scene
 - `boundsInParent()`
@@ -151,6 +158,9 @@ material is one draw call.
 - `morphs` — how many morph targets the geometry has, 0 for most
 - `weights` — per copy, free: how much of each morph target this one wears
 - `cullExempt` — true opts this node and its subtree out of any ancestor's cull volume
+- `cullDistance` — maximum camera distance in metres before camera culling (0 = unlimited)
+- `shadowCullDistance` — maximum camera distance in metres for off-camera shadow casters (0 = unlimited)
+- `occluder` — true when this object contributes a solid occluder to software occlusion culling
 
 ### Methods
 
@@ -174,6 +184,8 @@ material is one draw call.
 - `footIk(options)` — feet on the ground; `{ skeleton: true }` characters only. See Foot IK
 - `setCullVolume(options)` — anchor a sphere or cylinder cull volume on this subtree
 - `clearCullVolume()` — remove any cull volume anchored on this node
+- `setOccluder(options)` — mark this node as a conservative software box or mesh occluder
+- `clearOccluder()` — remove any software occluder attached to this node
 - `setLods(levels)` — register projected-size LOD levels for this mesh's geometry
 - `clearLods()` — remove LOD levels registered for this mesh's geometry
 - `bakeTexture({ size, material, generateMipmaps, clamp })` — bake this mesh's material on the GPU directly into a live `Texture` (default `512`, mipmapped, edge-clamped, zero CPU readback)
@@ -250,10 +262,12 @@ pipeline you can build draws triangles.
 - `stochastic` — sample this material's maps so a tiled surface stops having a period; for a texture with no structure in it
 - `castShadow` — true by default; false keeps this material out of the shadow maps (grass, wheat), and it still receives
 - `replaceBaseColor` — false by default; true ignores the mesh's own baseColorFactor and COLOR_0 tint so `map` supplies the full albedo (for textures baked by `mesh.bakeTexture()`)
+- `cullDensity` — deterministic GPU compute instance culling density in `[0, 1]` (default 1 = keep all)
 - `alive` — false once `dispose()` has been called on it
 
 ### Methods
 
+- `setCullDensityTransform(pos, turn)` — set or clear the sliding-map tile-space anchor for deterministic GPU density thinning
 - `dispose()`
 - `toJSON()`
 
@@ -517,10 +531,12 @@ sRGB — the default — and a linear one is refused.
 - `stochastic` — sample this material's maps so a tiled surface stops having a period; for a texture with no structure in it
 - `castShadow` — true by default; false keeps this material out of the shadow maps (grass, wheat), and it still receives
 - `replaceBaseColor` — false by default; true ignores the mesh's own baseColorFactor and COLOR_0 tint so `map` supplies the full albedo (for textures baked by `mesh.bakeTexture()`)
+- `cullDensity` — deterministic GPU compute instance culling density in `[0, 1]` (default 1 = keep all)
 - `alive` — false once `dispose()` has been called on it
 
 ### Methods
 
+- `setCullDensityTransform(pos, turn)` — set or clear the sliding-map tile-space anchor for deterministic GPU density thinning
 - `dispose()`
 - `toJSON()`
 
@@ -868,10 +884,12 @@ have been skipped; too small drops geometry you can see.
   `stochastic_sample(image, uv)` instead — see Material
 - `castShadow` — false keeps this material out of the shadow maps — see Material
 - `replaceBaseColor` — true ignores the mesh's own baseColorFactor and COLOR_0 tint — see Material
+- `cullDensity` — deterministic GPU compute instance culling density in `[0, 1]` — see Material
 - `alive` — false once `dispose()` has been called on it
 
 ### Methods
 
+- `setCullDensityTransform(pos, turn)` — set or clear the sliding-map tile-space anchor — see Material
 - `dispose()`
 - `toJSON()`
 
@@ -1058,7 +1076,7 @@ mesh.material = new three.LayeredMaterial({
   worst case, and is the number to compare between stacks — `three.stats()` cannot see a material
 - `uniforms, textures` — the ShaderMaterial proxies, under the generated names
 - `map, side, transparent, blending, opacity, roughness, metalness, reflectance, alphaTest, emissive,
-  emissiveIntensity, repeat, offset, uvVariants, stochastic, castShadow, replaceBaseColor, alive` — as ShaderMaterial. The
+  emissiveIntensity, repeat, offset, uvVariants, stochastic, castShadow, replaceBaseColor, cullDensity, alive` — as ShaderMaterial. The
   material's own `emissive` is added on top of whatever the layers glow, so a stack imported with an
   emissive layer and a material given one of its own do both.
 
@@ -1089,6 +1107,7 @@ mesh.material = new three.LayeredMaterial({
   });
   before.dispose();
   ```
+- `setCullDensityTransform(pos, turn)` — inherited from Material
 - `dispose()`
 - `toJSON()` — ShaderMaterial's, with `type`, `name`, `layers`, and `prelude` when there is one
 
@@ -1168,6 +1187,9 @@ if (hero.animation.name === 'land' && !hero.animation.playing) hero.play('idle',
 - `animations` — clip names, from `asset.instantiate()`
 - `animation` — the playhead, `{ name, time, duration, speed, loop, playing }`, or null
 - `cullExempt` — true opts this subtree out of any ancestor's cull volume
+- `cullDistance` — maximum camera distance in metres before camera culling (0 = unlimited)
+- `shadowCullDistance` — maximum camera distance in metres for off-camera shadow casters (0 = unlimited)
+- `occluder` — true when this object contributes a solid occluder to software occlusion culling
 
 ### Methods
 
@@ -1191,6 +1213,8 @@ if (hero.animation.name === 'land' && !hero.animation.playing) hero.play('idle',
 - `footIk(options)` — feet on the ground; `{ skeleton: true }` characters only. See Foot IK
 - `setCullVolume(options)` — anchor a sphere or cylinder cull volume on this subtree
 - `clearCullVolume()` — remove any cull volume anchored on this group
+- `setOccluder(options)` — mark this group as a conservative software box occluder
+- `clearOccluder()` — remove any software occluder attached to this group
 - `toJSON()`
 
 ## Box3
@@ -2513,6 +2537,7 @@ scene. Needs a GPU device.
 - `animation` — always null
 - `morphs, weights` — inherited from Mesh; a plane has no morph targets
 - `cullExempt` — inherited from Object3D
+- `cullDistance, shadowCullDistance, occluder` — inherited from Object3D
 
 ### Methods
 
@@ -2539,7 +2564,7 @@ scene. Needs a GPU device.
 - `setAnimationLod(opts)` — throws, for the same reason
 - `socket(bone)` — throws: a panel has no bones
 - `footIk(options)` — throws: a panel has no legs
-- `setCullVolume(options), clearCullVolume()` — inherited from Object3D
+- `setCullVolume(options), clearCullVolume(), setOccluder(options), clearOccluder()` — inherited from Object3D
 - `setLods(levels), clearLods(), bakeTexture(options)` — inherited from Mesh
 - `toJSON()`
 
@@ -2787,6 +2812,7 @@ the times it is inside a wall.
 - `blocks` — meaningless here, for the same reason
 - `morphs, weights` — inherited from Mesh; a helper's geometry has no morph targets
 - `cullExempt` — inherited from Object3D
+- `cullDistance, shadowCullDistance, occluder` — inherited from Object3D
 
 ### Methods
 
@@ -2808,7 +2834,7 @@ the times it is inside a wall.
 - `setAnimationLod(opts)` — throws, for the same reason
 - `socket(bone)` — throws: a helper has no bones
 - `footIk(options)` — throws: a helper has no legs
-- `setCullVolume(options), clearCullVolume()` — inherited from Object3D
+- `setCullVolume(options), clearCullVolume(), setOccluder(options), clearOccluder()` — inherited from Object3D
 - `setLods(levels), clearLods(), bakeTexture(options)` — inherited from Mesh
 - `toJSON()`
 
@@ -2851,6 +2877,7 @@ moving it.
 - `blocks` — meaningless here, for the same reason
 - `morphs, weights` — inherited from Mesh; a helper's geometry has no morph targets
 - `cullExempt` — inherited from Object3D
+- `cullDistance, shadowCullDistance, occluder` — inherited from Object3D
 
 ### Methods
 
@@ -2873,7 +2900,7 @@ moving it.
 - `setAnimationLod(opts)` — throws, for the same reason
 - `socket(bone)` — throws: a helper has no bones
 - `footIk(options)` — throws: a helper has no legs
-- `setCullVolume(options), clearCullVolume()` — inherited from Object3D
+- `setCullVolume(options), clearCullVolume(), setOccluder(options), clearOccluder()` — inherited from Object3D
 - `setLods(levels), clearLods(), bakeTexture(options)` — inherited from Mesh
 - `toJSON()`
 
@@ -2908,6 +2935,7 @@ Remember that a helper parented to a piece is inside that piece's box: align fir
 - `collisionOnly` — meaningless here: a helper is drawn and never queried
 - `blocks` — meaningless here, for the same reason
 - `cullExempt` — inherited from Object3D
+- `cullDistance, shadowCullDistance, occluder` — inherited from Object3D
 
 ### Methods
 
@@ -2929,7 +2957,7 @@ Remember that a helper parented to a piece is inside that piece's box: align fir
 - `setAnimationLod(opts)` — throws, for the same reason
 - `socket(bone)` — throws: a helper has no bones
 - `footIk(options)` — throws: a helper has no legs
-- `setCullVolume(options), clearCullVolume()` — inherited from Object3D
+- `setCullVolume(options), clearCullVolume(), setOccluder(options), clearOccluder()` — inherited from Object3D
 - `toJSON()`
 
 ## GridHelper
@@ -2969,6 +2997,7 @@ live. Divisions are capped at 256.
 - `blocks` — meaningless here, for the same reason
 - `morphs, weights` — inherited from Mesh; a helper's geometry has no morph targets
 - `cullExempt` — inherited from Object3D
+- `cullDistance, shadowCullDistance, occluder` — inherited from Object3D
 
 ### Methods
 
@@ -2990,7 +3019,7 @@ live. Divisions are capped at 256.
 - `setAnimationLod(opts)` — throws, for the same reason
 - `socket(bone)` — throws: a helper has no bones
 - `footIk(options)` — throws: a helper has no legs
-- `setCullVolume(options), clearCullVolume()` — inherited from Object3D
+- `setCullVolume(options), clearCullVolume(), setOccluder(options), clearOccluder()` — inherited from Object3D
 - `setLods(levels), clearLods(), bakeTexture(options)` — inherited from Mesh
 - `toJSON()`
 
@@ -3036,6 +3065,7 @@ Each shared edge is drawn once. A Group has no triangles of its own: traverse it
 - `blocks` — meaningless here, for the same reason
 - `morphs, weights` — inherited from Mesh; a helper's geometry has no morph targets
 - `cullExempt` — inherited from Object3D
+- `cullDistance, shadowCullDistance, occluder` — inherited from Object3D
 
 ### Methods
 
@@ -3057,6 +3087,6 @@ Each shared edge is drawn once. A Group has no triangles of its own: traverse it
 - `setAnimationLod(opts)` — throws, for the same reason
 - `socket(bone)` — throws: a helper has no bones
 - `footIk(options)` — throws: a helper has no legs
-- `setCullVolume(options), clearCullVolume()` — inherited from Object3D
+- `setCullVolume(options), clearCullVolume(), setOccluder(options), clearOccluder()` — inherited from Object3D
 - `setLods(levels), clearLods(), bakeTexture(options)` — inherited from Mesh
 - `toJSON()`

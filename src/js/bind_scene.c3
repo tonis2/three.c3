@@ -107,6 +107,11 @@ fn void? JsRuntime.bind_node_methods(&self)
 	self.js.@method(node, "setCullVolume", &js_set_cull_volume, self)!;
 	self.js.@method(node, "clearCullVolume", &js_clear_cull_volume, self)!;
 	self.js.@method(node, "setCullExempt", &js_set_cull_exempt, self)!;
+	self.js.@method(node, "setCullDistance", &js_set_cull_distance, self)!;
+	self.js.@method(node, "setShadowCullDistance", &js_set_shadow_cull_distance, self)!;
+	self.js.@method(node, "setOccluderBox", &js_set_occluder_box, self)!;
+	self.js.@method(node, "setOccluderMesh", &js_set_occluder_mesh, self)!;
+	self.js.@method(node, "clearOccluder", &js_clear_occluder, self)!;
 	self.js.@method(node, "setStatic", &js_set_static, self)!;
 	self.js.@method(node, "setCollides", &js_set_collides, self)!;
 	self.js.@method(node, "setCollisionOnly", &js_set_collision_only, self)!;
@@ -152,6 +157,10 @@ fn void? JsRuntime.bind_scene_verbs(&self, js::Value host)
 	self.js.@bind(host, "meshMorphs", &js_mesh_morphs, self)!;
 	self.js.@bind(host, "lodBiasGet", &js_lod_bias_get, self)!;
 	self.js.@bind(host, "lodBiasSet", &js_lod_bias_set, self)!;
+	self.js.@bind(host, "occlusionCullingGet", &js_occlusion_culling_get, self)!;
+	self.js.@bind(host, "occlusionCullingSet", &js_occlusion_culling_set, self)!;
+	self.js.@bind(host, "gpuCullingGet", &js_gpu_culling_get, self)!;
+	self.js.@bind(host, "gpuCullingSet", &js_gpu_culling_set, self)!;
 	self.js.@bind(host, "setMeshLods", &js_set_mesh_lods, self)!;
 	self.js.@bind(host, "clearMeshLods", &js_clear_mesh_lods, self)!;
 
@@ -1037,6 +1046,118 @@ fn void js_clear_cull_volume(JsRuntime* self, NodeRef ref) => ref.scene.clear_cu
 fn void js_set_cull_exempt(JsRuntime* self, NodeRef ref, bool exempt) => ref.scene.set_cull_exempt(ref.id, exempt);
 
 <*
+ `node.setCullDistance(distance)` — drop this node from camera rendering beyond `distance` metres (0 = unlimited).
+
+ @return? js::THREW
+*>
+fn void? js_set_cull_distance(JsRuntime* self, NodeRef ref, double distance)
+{
+	if (!math::is_finite(distance) || distance < 0.0)
+	{
+		return self.js.fail("cullDistance must be a non-negative finite number")~;
+	}
+	ref.scene.set_cull_distance(ref.id, (float)distance);
+}
+
+<*
+ `node.setShadowCullDistance(distance)` — drop off-camera shadow casting beyond `distance` metres (0 = unlimited).
+
+ @return? js::THREW
+*>
+fn void? js_set_shadow_cull_distance(JsRuntime* self, NodeRef ref, double distance)
+{
+	if (!math::is_finite(distance) || distance < 0.0)
+	{
+		return self.js.fail("shadowCullDistance must be a non-negative finite number")~;
+	}
+	ref.scene.set_shadow_cull_distance(ref.id, (float)distance);
+}
+
+<*
+ `node.setOccluderBox(minX, minY, minZ, maxX, maxY, maxZ, customBox, inset)` —
+ marks a node as a conservative software box occluder.
+
+ @return? js::THREW
+*>
+fn void? js_set_occluder_box(
+	JsRuntime* self,
+	NodeRef ref,
+	Vec3 min_p,
+	Vec3 max_p,
+	bool custom_box,
+	double inset
+)
+{
+	if (!math::is_finite(inset) || inset < 0.0)
+	{
+		return self.js.fail("setOccluder(): inset must be a non-negative finite number")~;
+	}
+	if (custom_box)
+	{
+		if (!math::is_finite(min_p.x) || !math::is_finite(min_p.y) || !math::is_finite(min_p.z)
+			|| !math::is_finite(max_p.x) || !math::is_finite(max_p.y) || !math::is_finite(max_p.z))
+		{
+			return self.js.fail("setOccluder(): box coordinates must be finite numbers")~;
+		}
+		if (min_p.x >= max_p.x || min_p.y >= max_p.y || min_p.z >= max_p.z)
+		{
+			return self.js.fail("setOccluder(): box min must be strictly less than max")~;
+		}
+	}
+	ref.scene.set_occluder_box(ref.id, { .min = min_p, .max = max_p }, custom_box, (float)inset);
+}
+
+// `node.setOccluderMesh()` — marks a node's low-poly mesh triangles as a software occluder.
+fn void js_set_occluder_mesh(JsRuntime* self, NodeRef ref) => ref.scene.set_occluder_mesh(ref.id);
+
+// `node.clearOccluder()` — removes any software occluder attached to this node.
+fn void js_clear_occluder(JsRuntime* self, NodeRef ref) => ref.scene.clear_occluder(ref.id);
+
+<*
+ `occlusionCullingGet(sceneId)` — whether software occluder culling is enabled for a scene.
+
+ @return? js::THREW
+*>
+fn bool? js_occlusion_culling_get(JsRuntime* self, uint id)
+{
+	Scene* scene = scene_named(self, id)!;
+	return scene.occlusion_culling;
+}
+
+<*
+ `occlusionCullingSet(sceneId, on)` — toggles software occluder culling for a scene.
+
+ @return? js::THREW
+*>
+fn void? js_occlusion_culling_set(JsRuntime* self, uint id, bool on)
+{
+	Scene* scene = scene_named(self, id)!;
+	scene.occlusion_culling = on;
+}
+
+<*
+ `gpuCullingGet(sceneId)` — whether GPU compute cluster/instance culling is enabled.
+
+ @return? js::THREW
+*>
+fn bool? js_gpu_culling_get(JsRuntime* self, uint id)
+{
+	Scene* scene = scene_named(self, id)!;
+	return scene.gpu_culling;
+}
+
+<*
+ `gpuCullingSet(sceneId, on)` — toggles GPU compute cluster/instance culling.
+
+ @return? js::THREW
+*>
+fn void? js_gpu_culling_set(JsRuntime* self, uint id, bool on)
+{
+	Scene* scene = scene_named(self, id)!;
+	scene.gpu_culling = on;
+}
+
+<*
  `lodBiasGet(sceneId)` — global LOD screen-size multiplier for one scene.
 
  @return? js::THREW
@@ -1436,6 +1557,14 @@ struct FrameStatsAnswer
 	uint shadow_culled;
 	// Copies dropped by subtree cull volumes over the last frame.
 	uint volume_culled;
+	// Drawables skipped in whole-subtree hierarchy prunes over the last frame.
+	uint subtree_culled;
+	// Drawables dropped by software occluders over the last frame.
+	uint occluded_culled;
+	// Sub-object clusters and GPU instances dropped by compute culling (from last completed slot).
+	uint gpu_clusters_culled;
+	uint gpu_instances_culled;
+	uint indirect_draws;
 	// What the last colour pass actually drew (post-cull, post-LOD, all views).
 	uint drawn_calls;
 	uint drawn_instances;
@@ -1550,6 +1679,11 @@ fn FrameStatsAnswer? js_stats(JsRuntime* self, Opt {int} id)
 		.culled_last_frame = (uint)stats.culled_last_frame,
 		.shadow_culled = (uint)stats.shadow_culled_last_frame,
 		.volume_culled = (uint)stats.volume_culled_last_frame,
+		.subtree_culled = (uint)stats.subtree_culled_last_frame,
+		.occluded_culled = (uint)stats.occluded_last_frame,
+		.gpu_clusters_culled = self.pass != null ? self.pass.gpu_cull.clusters_culled_last : 0,
+		.gpu_instances_culled = self.pass != null ? self.pass.gpu_cull.instances_culled_last : 0,
+		.indirect_draws = self.pass != null ? self.pass.gpu_cull.indirect_draws : 0,
 		.drawn_calls = self.pass != null ? self.pass.drawn_calls : 0,
 		.drawn_instances = self.pass != null ? self.pass.drawn_instances : 0,
 		.drawn_triangles = self.pass != null ? (double)self.pass.drawn_triangles : 0.0,

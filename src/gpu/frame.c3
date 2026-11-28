@@ -747,6 +747,7 @@ fn void Renderer.record_direct_eyes(&self, vk::CommandBuffer cmd, uint slot,
 
 	// Multiview prepass (if enabled) runs inside the scene rendering below.
 	self.timer.skip(slot, FrameMark.PREPASS);
+	self.pass.record_gpu_cull_barrier(cmd);
 
 	self.timer.scene_begin(cmd, slot);
 	self.target.begin_render_to(cmd, output, output_view, clear, store_depth: false, format: TARGET_COLOR_FORMAT);
@@ -786,6 +787,7 @@ fn bool? Renderer.record_hdr_frame(&self, vk::CommandBuffer cmd, uint slot,
 	self.timer.mark(cmd, slot, FrameMark.OCCLUSION);
 
 	self.pass.cache_rect = cache_dirty;
+	if (!cache_reuse) self.pass.record_gpu_cull_barrier(cmd);
 	bool prepassed = cache_reuse ? false
 		: self.pass.record_depth_prepass(cmd, &self.target, cache_partial, posted);
 	self.timer.mark(cmd, slot, FrameMark.PREPASS);

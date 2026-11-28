@@ -1,6 +1,6 @@
 // three.c3 — sides, blending, and the two built-in materials.
 
-import { asPair, readColor } from './math.js';
+import { asPair, asTriple, readColor } from './math.js';
 import { LinearSRGBColorSpace, SRGBColorSpace, Texture } from './texture.js';
 
 const H = globalThis.__three;
@@ -496,6 +496,31 @@ export class Material {
 		H.setReplaceBaseColor(this._index(), v);
 	}
 
+	// Deterministic GPU compute instance culling density in [0, 1] (default 1 = keep all).
+	// Values below 1 drop instances in compute before vertex shading and draw via indirect draw.
+	get cullDensity() { return H.getCullDensity(this._index()); }
+
+	set cullDensity(v) {
+		const d = +v;
+		if (!Number.isFinite(d) || d < 0 || d > 1) {
+			throw new RangeError(`material.cullDensity must be a finite number in [0, 1], got ${v}`);
+		}
+		H.setCullDensity(this._index(), d);
+	}
+
+	// Set or clear an optional tile-space anchor (`pos = [x,y,z]`, `turn = [cos, sin, invScale]`)
+	// so GPU density thinning stays spatially stable on sliding/rotating tabletop maps.
+	setCullDensityTransform(pos, turn) {
+		if (pos === null || pos === undefined) {
+			H.setCullDensityTransform(this._index(), false, 0, 0, 0, 1, 0, 1);
+			return this;
+		}
+		const p = asTriple(pos, 'setCullDensityTransform() pos');
+		const t = asTriple(turn, 'setCullDensityTransform() turn');
+		H.setCullDensityTransform(this._index(), true, p[0], p[1], p[2], t[0], t[1], t[2]);
+		return this;
+	}
+
 	// `{ roughness, metalness, reflectance, alphaTest, castShadow, replaceBaseColor }` off a
 	// constructor's options, for every constructor that takes options.
 	//
@@ -510,6 +535,9 @@ export class Material {
 		if (options.castShadow !== undefined) material.castShadow = options.castShadow;
 		if (options.replaceBaseColor !== undefined) {
 			material.replaceBaseColor = options.replaceBaseColor;
+		}
+		if (options.cullDensity !== undefined) {
+			material.cullDensity = options.cullDensity;
 		}
 		// The intensity first, so a description that states both lands on the pair
 		// it wrote whichever order the setters read the other half back in.

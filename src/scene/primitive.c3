@@ -980,6 +980,7 @@ fn void? GpuMesh.upload_streams(&self, Gpu* gpu, GeometryBuilder* geometry)
 	self.has_skin = geometry.joints.len() == vertices && geometry.weights.len() == vertices;
 
 	self.positions = gpu.upload_stream(geometry.positions.entries, Vec3::size * vertices)!;
+	self.bounding_sphere = compute_bounding_sphere(geometry.positions.array_view());
 	if (self.has_normals) self.normals = gpu.upload_stream(geometry.normals.entries, Vec3::size * vertices)!;
 	if (self.has_uvs) self.uvs = gpu.upload_stream(geometry.uvs.entries, Vec2::size * vertices)!;
 	if (self.has_colors) self.colors = gpu.upload_stream(geometry.colors.entries, Vec4::size * vertices)!;
@@ -990,6 +991,21 @@ fn void? GpuMesh.upload_streams(&self, Gpu* gpu, GeometryBuilder* geometry)
 		self.weights = gpu.upload_stream(geometry.weights.entries, Vec4::size * vertices)!;
 	}
 	uint[] indices = geometry.indices.array_view();
+	self.clusters = { };
+	self.cluster_count = 0;
+	if (!self.has_skin && indices.len >= (sz)MESH_CLUSTER_MIN_TRIS * 3 && indices.len % 3 == 0)
+	{
+		@pool()
+		{
+			MeshCluster[] built;
+			uint count = build_mesh_clusters(geometry.positions.array_view(), indices, &built, tmem);
+			if (count > 0)
+			{
+				self.clusters = gpu.upload_stream(built.ptr, MeshCluster::size * built.len)!;
+				self.cluster_count = count;
+			}
+		};
+	}
 	bool fits_short = self.vertex_count <= 65535;
 	if (fits_short)
 	{
@@ -1006,9 +1022,11 @@ fn void? GpuMesh.upload_streams(&self, Gpu* gpu, GeometryBuilder* geometry)
 	{
 		@pool()
 		{
-			ushort[] narrowed = alloc::new_array(tmem, ushort, indices.len);
+			// Pad to even count (4-byte multiple) so compute shaders can read packed uint32 words safely.
+			sz padded = (indices.len + 1) & ~(sz)1;
+			ushort[] narrowed = alloc::new_array(tmem, ushort, padded);
 			foreach (i, idx : indices) narrowed[i] = (ushort)idx;
-			self.indices = gpu.upload_indices(narrowed.ptr, ushort::size * narrowed.len)!;
+			self.indices = gpu.upload_indices(narrowed.ptr, ushort::size * padded)!;
 		};
 		self.short_indices = true;
 	}

@@ -35,7 +35,8 @@ fn vk::Memory? Gpu.upload_stream(&self, void* data, sz size)
 }
 
 <*
- Uploads an index buffer. Bound the ordinary way; no address is taken.
+ Uploads an index buffer. Also carries storage/BDA bits so compute cluster culling
+ can read the cluster-ordered index stream without duplicating memory.
 
  @require data != null && size > 0
 *>
@@ -43,7 +44,8 @@ fn vk::Memory? Gpu.upload_indices(&self, void* data, sz size)
 {
 	return vk::new_buffer(
 		&self.allocator,
-		usage: BUFFER_USAGE_INDEX_BUFFER_BIT,
+		usage: BUFFER_USAGE_INDEX_BUFFER_BIT | BUFFER_USAGE_STORAGE_BUFFER_BIT
+			| BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
 		properties: MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
 		data: data,
 		data_size: size,
@@ -122,6 +124,41 @@ fn vk::Memory? Gpu.create_device_storage(&self, sz size)
 	return vk::new_buffer(
 		&self.allocator,
 		usage: BUFFER_USAGE_STORAGE_BUFFER_BIT | BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+		properties: MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+		data_size: size,
+	);
+}
+
+<*
+ Host-visible indirect-draw command buffer readable by `vkCmdDrawIndexedIndirect`
+ and atomically updated by GPU compute culling shaders.
+
+ @require size > 0
+*>
+fn vk::Memory? Gpu.create_indirect_dynamic(&self, sz size)
+{
+	vk::MemoryPropertyFlags properties = MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	if (self.has_cached_dynamic_memory()) properties |= MEMORY_PROPERTY_HOST_CACHED_BIT;
+	return vk::new_buffer(
+		&self.allocator,
+		usage: BUFFER_USAGE_INDIRECT_BUFFER_BIT | BUFFER_USAGE_STORAGE_BUFFER_BIT
+			| BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | BUFFER_USAGE_TRANSFER_DST_BIT,
+		properties: properties,
+		data_size: size,
+	);
+}
+
+<*
+ Device-local index buffer written by compute cluster culling and bound with `vkCmdBindIndexBuffer`.
+
+ @require size > 0
+*>
+fn vk::Memory? Gpu.create_index_storage(&self, sz size)
+{
+	return vk::new_buffer(
+		&self.allocator,
+		usage: BUFFER_USAGE_INDEX_BUFFER_BIT | BUFFER_USAGE_STORAGE_BUFFER_BIT
+			| BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
 		properties: MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
 		data_size: size,
 	);

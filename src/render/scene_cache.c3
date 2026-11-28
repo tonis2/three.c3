@@ -661,7 +661,12 @@ fn vk::Rect2D MeshPass.scene_cache_update(&self, SceneCache* cache, Target* targ
 	global = @hash_value(global, self.frame_view_projection);
 	global = @hash_value(global, self.scene != null ? self.scene.id : 0u);
 	global = @hash_value(global, self.scene_rect);
-	if (self.scene != null) global = @hash_value(global, self.scene.look.sky);
+	if (self.scene != null)
+	{
+		global = @hash_value(global, self.scene.look.sky);
+		global = @hash_value(global, self.scene.occlusion_culling);
+		global = @hash_value(global, self.scene.gpu_culling);
+	}
 	global = @hash_value(global, self.lighting);
 	global = @hash_value(global, self.assets.revision);
 	global = @hash_value(global, self.debug_view);

@@ -61,6 +61,8 @@ module three;
 enum ShaderPass : char
 {
 	CLUSTER,
+	CULL_CLUSTERS,
+	CULL_INSTANCES,
 	SKIN,
 	SHADOW,
 	SHADOW_CUTOUT,
@@ -108,6 +110,10 @@ fn ShaderModule? compile_shader(
 	{
 		case ShaderPass.CLUSTER:
 			return compile_shady_cached(cluster_def(), ClusterPush, compiled, specs);
+		case ShaderPass.CULL_CLUSTERS:
+			return compile_shady_cached(cull_clusters_def(), CullClusterPush, compiled, specs);
+		case ShaderPass.CULL_INSTANCES:
+			return compile_shady_cached(cull_instances_def(), CullInstancePush, compiled, specs);
 		case ShaderPass.SKIN:
 			return compile_shady_cached(skin_def(), SkinPush, compiled, specs);
 		case ShaderPass.SHADOW:

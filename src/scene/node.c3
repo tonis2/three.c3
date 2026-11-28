@@ -262,6 +262,25 @@ struct Node
 	bool cull_exempt;
 	// Last selected LOD tier (0 = base mesh, 1..MAX_LOD_LEVELS = chain entry) for hysteresis.
 	char last_lod;
+	// Max camera distance in metres (0 = unlimited) for camera and off-camera shadow culling.
+	float cull_distance;
+	float shadow_cull_distance;
+	// Cached conservative world draw box (own mesh + skin/soft/margin) and subtree union.
+	collision::Aabb3 cull_box;
+	collision::Aabb3 subtree_box;
+	uint subtree_drawables;
+	bool has_cull_box;
+	bool has_subtree_box;
+	bool subtree_dirty;
+	bool subtree_has_cull_exempt;
+	bool subtree_has_caster;
+	bool subtree_has_soft;
+	bool subtree_has_occluder;
+	// Software occluder definition attached to this node (NONE when not an occluder).
+	OccluderKind occluder_kind;
+	collision::Aabb3 occluder_box;
+	float occluder_inset;
+	bool occluder_custom_box;
 
 	<*
 	 Whether this node is collision geometry.

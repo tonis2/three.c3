@@ -376,6 +376,12 @@ struct Material
 	// 
 	// Never read directly outside `Material.surface`.
 	float one_minus_roughness;
+	// `material.cullDensity`, stored as `1 - density` so zero-init defaults to 1.0 (keep all).
+	float one_minus_cull_density;
+	// Optional sliding-map tile-space anchor for deterministic GPU density thinning.
+	bool cull_density_anchored;
+	float[4] cull_density_pos;
+	float[4] cull_density_turn;
 	// `material.metalness` and `material.reflectance`, both 0 by default, so the
 	// zero fill is already the right answer and neither needs inverting.
 	// 
@@ -660,6 +666,11 @@ fn float[4] Material.uv_transform_or_identity(&self)
 fn float Material.opacity(&self)
 {
 	return 1.0f - self.one_minus_opacity;
+}
+
+fn float Material.cull_density(&self)
+{
+	return 1.0f - self.one_minus_cull_density;
 }
 
 <*

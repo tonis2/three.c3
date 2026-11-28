@@ -267,6 +267,10 @@ struct Bucket
 	 on a hundred copies of a zombie.
 	*>
 	bool preskinned;
+	// Metadata captured during bucket coalescing for GPU compute culling.
+	char cull_volume;
+	bool has_occluder;
+	bool flipped_winding;
 }
 
 <*
@@ -373,6 +377,10 @@ struct SceneStats
 	uint shadow_culled_last_frame;
 	// Copies dropped by a subtree `CullVolume` over the last frame.
 	uint volume_culled_last_frame;
+	// Drawables skipped in whole-subtree hierarchy prunes over the last frame.
+	uint subtree_culled_last_frame;
+	// Drawables dropped by software occluders over the last frame.
+	uint occluded_last_frame;
 
 	<*
 	 What skinning costs, reported apart from everything else.
@@ -670,6 +678,22 @@ struct Scene
 	uint cull_volume_count;
 	uint volume_culled;
 	uint volume_culled_last_frame;
+	uint subtree_culled;
+	uint subtree_culled_last_frame;
+	// Stereo-safe software occluder culling state (buffer allocated lazily on first occluder).
+	bool occlusion_culling;
+	// GPU compute cluster/instance culling toggle (default true).
+	bool gpu_culling;
+	uint occluder_count;
+	uint occluded;
+	uint occluded_last_frame;
+	OcclusionBuffer* occlusion;
+	// Subtree conservative-bound cache state for hierarchical culling.
+	bool subtree_bounds_dirty_all;
+	ulong subtree_assets_revision;
+	ulong subtree_margins_hash;
+	ulong subtree_casting_hash;
+	sz subtree_soft_count;
 	// Per-mesh fallback LOD chains and global screen-size bias (default 1.0).
 	List {LodChain} mesh_lods;
 	float lod_bias;
@@ -944,6 +968,8 @@ fn Scene* Scene.init(&self)
 	self.id = next_scene_id++;
 	self.look = DEFAULT_LOOK;
 	self.cull = true;
+	self.occlusion_culling = true;
+	self.gpu_culling = true;
 	self.lod_bias = 1.0f;
 	self.started = true;
 	self.root = self.create_slot(NO_NODE, NO_ASSET, NO_MESH, "root");
@@ -983,10 +1009,12 @@ fn void Scene.invalidate(&self, Node* node = null, NodeId moved = NO_NODE)
 	if (moved.is_set())
 	{
 		self.query.note_moved(moved);
+		self.mark_subtree_dirty(moved);
 	}
 	else
 	{
 		self.query.drop();
+		self.subtree_bounds_dirty_all = true;
 	}
 	if (node == null)
 	{
@@ -997,6 +1025,25 @@ fn void Scene.invalidate(&self, Node* node = null, NodeId moved = NO_NODE)
 	else if (node.static_caster)
 	{
 		self.static_changed(node);
+	}
+}
+
+<*
+ Marks `id` and its ancestors as needing a conservative subtree-bounds refresh.
+ Stops at the first ancestor already marked dirty.
+*>
+fn void Scene.mark_subtree_dirty(&self, NodeId id)
+{
+	Node* first = self.node(id);
+	if (first == null) return;
+	first.subtree_dirty = true;
+	NodeId at = first.parent;
+	while (at.is_set())
+	{
+		Node* n = self.node(at);
+		if (n == null || n.subtree_dirty) break;
+		n.subtree_dirty = true;
+		at = n.parent;
 	}
 }
 
@@ -1127,6 +1174,11 @@ fn void Scene.free(&self)
 		}
 	}
 	self.mesh_lods.free();
+	if (self.occlusion != null)
+	{
+		mem::free(self.occlusion);
+		self.occlusion = null;
+	}
 	self.physics.close();
 	self.drop_nav();
 	self.nav_fields.free();
@@ -1317,6 +1369,7 @@ fn void Scene.set_skin(&self, NodeId id, int skin)
 	node.pose = 0;
 	node.pose_next = 0;
 	node.pose_t = 0;
+	self.mark_subtree_dirty(id);
 	// A character cannot be a static caster — `set_static_caster` refuses one, and
 	// this is the other door: a node may be given a skin *after* it was marked
 	// static, and a pose offset moving is a silhouette moving with no transform to
@@ -1838,6 +1891,7 @@ fn NodeId Scene.create_slot(&self, NodeId parent, AssetId asset, uint mesh, Stri
 		.collides        = true,
 		.blocks          = true,
 		.dirty           = true,
+		.subtree_dirty   = true,
 		.generation      = generation,
 		.alive           = true,
 	};
@@ -1928,6 +1982,11 @@ fn void Scene.kill(&self, NodeId id)
 		}
 		node.own_cull_volume = 0;
 		node.cull_volume = 0;
+	}
+	if (node.occluder_kind != NONE)
+	{
+		if (self.occluder_count > 0) self.occluder_count--;
+		node.occluder_kind = NONE;
 	}
 
 	if (node.name.len > 0) node.name.free(mem);
@@ -2083,6 +2142,7 @@ fn void Scene.set_visible(&self, NodeId id, bool visible)
 	// the no-op it should be. A missing parent is the root's case.
 	Node* parent = self.node(node.parent);
 	self.propagate_visible(id, parent == null || parent.world_visible);
+	self.mark_subtree_dirty(id);
 }
 
 <*
@@ -2105,7 +2165,11 @@ fn void Scene.propagate_visible(&self, NodeId id, bool parent_visible)
 	if (node == null) return;
 
 	bool now = parent_visible && node.visible;
-	if (node.static_caster && node.world_visible != now) self.static_changed(node);
+	if (node.world_visible != now)
+	{
+		if (node.static_caster) self.static_changed(node);
+		node.subtree_dirty = true;
+	}
 	node.world_visible = now;
 
 	sz count = node.children.len();
@@ -2157,8 +2221,9 @@ fn void Scene.set_blocks(&self, NodeId id, bool blocks)
 fn void Scene.set_collision_only(&self, NodeId id, bool only)
 {
 	Node* node = self.node(id);
-	if (node == null) return;
+	if (node == null || node.collision_only == only) return;
 	node.collision_only = only;
+	self.mark_subtree_dirty(id);
 }
 
 <*
@@ -2193,7 +2258,11 @@ fn void Scene.set_material(&self, NodeId id, uint material)
 {
 	Node* node = self.node(id);
 	if (node == null) return;
-	node.material = material;
+	if (node.material != material)
+	{
+		node.material = material;
+		self.mark_subtree_dirty(id);
+	}
 	// Not `mark_moved`: nothing about the node's transform changed and the world
 	// box is where it was. What *can* change is whether this copy casts at all —
 	// `MeshPass.casts_shadow` reads the material's blend mode — so a static caster
@@ -2387,6 +2456,7 @@ fn bool Scene.set_cull_volume(
 	{
 		Node* parent = self.node(node.parent);
 		self.propagate_cull_volume(root, parent != null ? parent.cull_volume : 0);
+		self.mark_subtree_dirty(root);
 	}
 	return true;
 }
@@ -2410,6 +2480,7 @@ fn void Scene.clear_cull_volume(&self, NodeId root)
 	node.own_cull_volume = 0;
 	Node* parent = self.node(node.parent);
 	self.propagate_cull_volume(root, parent != null ? parent.cull_volume : 0);
+	self.mark_subtree_dirty(root);
 }
 
 <*
@@ -2425,6 +2496,86 @@ fn void Scene.set_cull_exempt(&self, NodeId id, bool exempt)
 	node.cull_exempt = exempt;
 	Node* parent = self.node(node.parent);
 	self.propagate_cull_volume(id, parent != null ? parent.cull_volume : 0);
+	self.mark_subtree_dirty(id);
+}
+
+<*
+ Sets the maximum camera distance in metres for rendering this node (0 = unlimited).
+
+ @param id : "Node to configure"
+ @param distance : "Non-negative finite distance in metres, or 0 for unlimited"
+ @require math::is_finite(distance) && distance >= 0.0f : "Cull distance must be finite and non-negative"
+*>
+fn void Scene.set_cull_distance(&self, NodeId id, float distance)
+{
+	Node* node = self.node(id);
+	if (node == null) return;
+	node.cull_distance = distance;
+}
+
+<*
+ Sets the maximum camera distance in metres for keeping off-camera shadow casters (0 = unlimited).
+
+ @param id : "Node to configure"
+ @param distance : "Non-negative finite distance in metres, or 0 for unlimited"
+ @require math::is_finite(distance) && distance >= 0.0f : "Shadow cull distance must be finite and non-negative"
+*>
+fn void Scene.set_shadow_cull_distance(&self, NodeId id, float distance)
+{
+	Node* node = self.node(id);
+	if (node == null) return;
+	node.shadow_cull_distance = distance;
+}
+
+<*
+ Marks a node as a conservative box occluder for software occlusion culling.
+
+ @param id : "Node that carries the occluder"
+ @param box : "Local-space solid box when custom_box is true"
+ @param custom_box : "True to use `box`, false to use the node's own mesh bounds"
+ @param inset : "Optional inward shrink in local metres applied to the box"
+ @require math::is_finite(inset) && inset >= 0.0f : "Occluder inset must be finite and non-negative"
+*>
+fn void Scene.set_occluder_box(&self, NodeId id, collision::Aabb3 box = { }, bool custom_box = false, float inset = 0.0f)
+{
+	Node* node = self.node(id);
+	if (node == null) return;
+	if (node.occluder_kind == NONE) self.occluder_count++;
+	node.occluder_kind = BOX;
+	node.occluder_box = box;
+	node.occluder_custom_box = custom_box;
+	node.occluder_inset = inset;
+	self.mark_subtree_dirty(id);
+}
+
+<*
+ Marks a node as a low-poly mesh occluder (triangles up to `OCC_MAX_MESH_TRIS` are rasterized).
+
+ @param id : "Node whose mesh triangles act as an occluder"
+*>
+fn void Scene.set_occluder_mesh(&self, NodeId id)
+{
+	Node* node = self.node(id);
+	if (node == null) return;
+	if (node.occluder_kind == NONE) self.occluder_count++;
+	node.occluder_kind = MESH;
+	node.occluder_custom_box = false;
+	node.occluder_inset = 0.0f;
+	self.mark_subtree_dirty(id);
+}
+
+<*
+ Removes any software occluder attached to `id`.
+*>
+fn void Scene.clear_occluder(&self, NodeId id)
+{
+	Node* node = self.node(id);
+	if (node == null || node.occluder_kind == NONE) return;
+	node.occluder_kind = NONE;
+	node.occluder_custom_box = false;
+	node.occluder_inset = 0.0f;
+	if (self.occluder_count > 0) self.occluder_count--;
+	self.mark_subtree_dirty(id);
 }
 
 <*
@@ -2597,7 +2748,7 @@ fn void Scene.update_world_matrices(&self)
 	self.matrices_current = true;
 }
 
-fn void Scene.update_branch(
+fn bool Scene.update_branch(
 	&self,
 	NodeId id,
 	Matrix4f parent_world,
@@ -2607,7 +2758,7 @@ fn void Scene.update_branch(
 )
 {
 	Node* node = self.node(id);
-	if (node == null) return;
+	if (node == null) return false;
 
 	bool changed = parent_changed || node.dirty;
 	if (changed)
@@ -2640,7 +2791,9 @@ fn void Scene.update_branch(
 		if (node.static_caster) self.static_changed(node);
 	}
 
+	bool prev_visible = node.world_visible;
 	node.world_visible = parent_visible && node.visible;
+	bool dirty_bounds = changed || (node.world_visible != prev_visible);
 	char volume = node.cull_exempt ? 0 : (node.own_cull_volume != 0 ? node.own_cull_volume : parent_volume);
 	node.cull_volume = volume;
 
@@ -2654,8 +2807,10 @@ fn void Scene.update_branch(
 	for (sz i = 0; i < count; i++)
 	{
 		NodeId child = self.nodes[id.index].children[i];
-		self.update_branch(child, world, visible, changed, volume);
+		if (self.update_branch(child, world, visible, changed, volume)) dirty_bounds = true;
 	}
+	if (dirty_bounds) self.nodes[id.index].subtree_dirty = true;
+	return dirty_bounds;
 }
 
 <*
@@ -2762,6 +2917,41 @@ fn Plane plane_of(float[<4>] v) @local
 	return { .normal = normal / length, .distance = v[3] / length };
 }
 
+enum FrustumHit : char
+{
+	OUTSIDE,
+	INTERSECT,
+	INSIDE,
+}
+
+<*
+ Classifies `box` against all six frustum planes: completely outside, straddling,
+ or completely inside (so descendants can skip per-node frustum tests).
+*>
+fn FrustumHit Frustum.classify(&self, collision::Aabb3 box)
+{
+	bool all_inside = true;
+	foreach (&plane : self.planes)
+	{
+		Vec3 positive = {
+			plane.normal.x >= 0 ? box.max.x : box.min.x,
+			plane.normal.y >= 0 ? box.max.y : box.min.y,
+			plane.normal.z >= 0 ? box.max.z : box.min.z,
+		};
+		if (plane.normal.dot(positive) + plane.distance < 0) return OUTSIDE;
+		if (all_inside)
+		{
+			Vec3 negative = {
+				plane.normal.x >= 0 ? box.min.x : box.max.x,
+				plane.normal.y >= 0 ? box.min.y : box.max.y,
+				plane.normal.z >= 0 ? box.min.z : box.max.z,
+			};
+			if (plane.normal.dot(negative) + plane.distance < 0) all_inside = false;
+		}
+	}
+	return all_inside ? INSIDE : INTERSECT;
+}
+
 <*
  Is any part of `box` on the inside of every plane?
 
@@ -2782,6 +2972,14 @@ fn bool Frustum.contains(&self, collision::Aabb3 box)
 		if (plane.normal.dot(positive) + plane.distance < 0) return false;
 	}
 	return true;
+}
+
+fn float aabb_distance_sq(collision::Aabb3 box, Vec3 point) @local @inline
+{
+	float dx = math::clamp(point.x, box.min.x, box.max.x) - point.x;
+	float dy = math::clamp(point.y, box.min.y, box.max.y) - point.y;
+	float dz = math::clamp(point.z, box.min.z, box.max.z) - point.z;
+	return dx * dx + dy * dy + dz * dz;
 }
 
 // `box` into `total`, or `total` becomes it when `found` says there is nothing yet.
@@ -3035,7 +3233,8 @@ fn void Scene.update(
 	bool shadow_all = false,
 	Matrix4f[] extra_view_projections = { },
 	bool[] casting = { },
-	float proj_y = 0.0f
+	float proj_y = 0.0f,
+	Vec3* camera_eye = null
 )
 {
 	self.update_world_matrices();
@@ -3067,7 +3266,10 @@ fn void Scene.update(
 			shadow_all,
 			extra_frustums,
 			casting,
-			use_proj_y
+			use_proj_y,
+			camera_eye,
+			&view_projection,
+			extra_view_projections
 		);
 	};
 	// Promoted here rather than inside `build_draw_list`, because this call is what
@@ -3078,6 +3280,8 @@ fn void Scene.update(
 	self.culled_last_frame = self.culled;
 	self.shadow_culled_last_frame = self.shadow_culled;
 	self.volume_culled_last_frame = self.volume_culled;
+	self.subtree_culled_last_frame = self.subtree_culled;
+	self.occluded_last_frame = self.occluded;
 }
 
 // ----------------------------------------------------------------------------
@@ -3120,15 +3324,492 @@ fn uint draw_order(uint material, bool transparent) @local
 	return transparent ? TRANSPARENT_ORDER : material;
 }
 
+struct CullCtx @local
+{
+	Assets* assets;
+	Frustum* frustum;
+	Frustum[] extra_frustums;
+	Frustum* light;
+	Plane* near;
+	Vec3* camera_eye;
+	OcclusionBuffer* occlusion;
+	bool[] transparent;
+	bool[] casting;
+	ResolvedCullVolume* resolved;
+	bool shadow_all;
+	bool check_volumes;
+	bool check_lods;
+	float proj_y;
+}
+
+fn ulong hash_float_slice(float[] xs) @local
+{
+	ulong h = (ulong)xs.len * 0x9e3779b97f4a7c15ul;
+	foreach (v : xs) h = @hash_value(h, v);
+	return h;
+}
+
+fn ulong hash_bool_slice(bool[] xs) @local
+{
+	ulong h = (ulong)xs.len * 0x517cc1b727220a95ul;
+	foreach (v : xs) h = @hash_value(h, v);
+	return h;
+}
+
+<*
+ Refreshes cached conservative per-node and subtree world AABBs for dirty branches.
+ Untouched static branches return in O(1).
+*>
+fn void Scene.update_subtree_bounds(&self, Assets* assets, float[] margins, bool[] casting)
+{
+	if (!self.root.is_set()) return;
+	ulong margins_hash = hash_float_slice(margins);
+	ulong casting_hash = hash_bool_slice(casting);
+	sz soft_count = self.physics.softs.len();
+	bool force = self.subtree_bounds_dirty_all
+		|| self.subtree_assets_revision != assets.revision
+		|| self.subtree_margins_hash != margins_hash
+		|| self.subtree_casting_hash != casting_hash
+		|| self.subtree_soft_count != soft_count;
+
+	self.update_subtree_node(self.root, assets, margins, casting, force);
+	self.subtree_bounds_dirty_all = false;
+	self.subtree_assets_revision = assets.revision;
+	self.subtree_margins_hash = margins_hash;
+	self.subtree_casting_hash = casting_hash;
+	self.subtree_soft_count = soft_count;
+}
+
+fn void Scene.update_subtree_node(&self, NodeId id, Assets* assets, float[] margins, bool[] casting, bool force)
+{
+	Node* node = self.node(id);
+	if (node == null) return;
+	if (!force && !node.subtree_dirty && !node.subtree_has_soft) return;
+
+	if (!node.alive || !node.world_visible)
+	{
+		node.has_cull_box = false;
+		node.has_subtree_box = false;
+		node.subtree_drawables = 0;
+		node.subtree_has_cull_exempt = false;
+		node.subtree_has_caster = false;
+		node.subtree_has_soft = false;
+		node.subtree_has_occluder = false;
+		node.subtree_dirty = false;
+		return;
+	}
+
+	bool has_box = false;
+	collision::Aabb3 box = { };
+	uint drawables = 0;
+	bool has_vol_override = false;
+	bool has_caster = false;
+	bool has_soft = false;
+	bool has_occluder = node.occluder_kind != NONE;
+
+	if (node.asset.is_set() && node.mesh != NO_MESH && !node.collision_only)
+	{
+		GpuMesh* mesh = assets.mesh(node.asset, node.mesh);
+		if (mesh != null && mesh.uploaded)
+		{
+			SoftMesh* soft = self.physics.soft_for(id);
+			collision::Aabb3 local = mesh.bounds;
+			if (node.skin >= 0) local = self.skinned_box(assets, id, node.asset, local);
+			if (soft != null)
+			{
+				local = soft.bounds;
+				has_soft = true;
+			}
+			if (node.material < margins.len && margins[node.material] > 0.0f)
+			{
+				local = local.grow(margins[node.material]);
+			}
+			collision::Aabb3 own_box = local.transform_matrix(node.world);
+			node.cull_box = own_box;
+			node.has_cull_box = true;
+			box = own_box;
+			has_box = true;
+			drawables = 1;
+			if (node.material >= casting.len || casting[node.material]) has_caster = true;
+		}
+		else
+		{
+			node.has_cull_box = false;
+		}
+	}
+	else
+	{
+		node.has_cull_box = false;
+	}
+
+	sz child_count = node.children.len();
+	for (sz i = 0; i < child_count; i++)
+	{
+		NodeId child_id = self.nodes[id.index].children[i];
+		self.update_subtree_node(child_id, assets, margins, casting, force);
+		Node* child = self.node(child_id);
+		if (child == null || !child.alive || !child.world_visible) continue;
+		if (child.has_subtree_box) union_into(&box, &has_box, child.subtree_box);
+		drawables += child.subtree_drawables;
+		if (child.cull_exempt || child.own_cull_volume != 0 || child.subtree_has_cull_exempt)
+		{
+			has_vol_override = true;
+		}
+		has_caster = has_caster || child.subtree_has_caster;
+		has_soft = has_soft || child.subtree_has_soft;
+		has_occluder = has_occluder || child.subtree_has_occluder;
+	}
+
+	Node* done = &self.nodes[id.index];
+	done.subtree_box = box;
+	done.has_subtree_box = has_box;
+	done.subtree_drawables = drawables;
+	done.subtree_has_cull_exempt = has_vol_override;
+	done.subtree_has_caster = has_caster;
+	done.subtree_has_soft = has_soft;
+	done.subtree_has_occluder = has_occluder;
+	done.subtree_dirty = false;
+}
+
+<*
+ Walks only branches containing active occluders and rasterizes them into `occ`.
+*>
+fn void Scene.rasterize_occluder_branch(&self, NodeId id, Assets* assets, Frustum* frustum, Frustum[] extra_frustums, OcclusionBuffer* occ)
+{
+	Node* node = self.node(id);
+	if (node == null || !node.alive || !node.world_visible || !node.subtree_has_occluder) return;
+
+	if (node.occluder_kind == BOX)
+	{
+		collision::Aabb3 local;
+		bool valid = false;
+		if (node.occluder_custom_box)
+		{
+			local = node.occluder_box;
+			valid = true;
+		}
+		else if (node.asset.is_set() && node.mesh != NO_MESH)
+		{
+			GpuMesh* mesh = assets.mesh(node.asset, node.mesh);
+			if (mesh != null && mesh.uploaded)
+			{
+				local = mesh.bounds;
+				valid = true;
+			}
+		}
+		if (valid)
+		{
+			if (node.occluder_inset > 0.0f)
+			{
+				Vec3 pad = { node.occluder_inset, node.occluder_inset, node.occluder_inset };
+				local = { .min = local.min + pad, .max = local.max - pad };
+			}
+			if (local.min.x < local.max.x && local.min.y < local.max.y && local.min.z < local.max.z)
+			{
+				collision::Aabb3 world_box = local.transform_matrix(node.world);
+				bool in_view = frustum == null || frustum.contains(world_box);
+				if (!in_view)
+				{
+					foreach (&extra : extra_frustums)
+					{
+						if (extra.contains(world_box))
+						{
+							in_view = true;
+							break;
+						}
+					}
+				}
+				if (in_view) occ.rasterize_box(local, node.world);
+			}
+		}
+	}
+	else if (node.occluder_kind == MESH && node.asset.is_set() && node.mesh != NO_MESH)
+	{
+		GpuMesh* mesh = assets.mesh(node.asset, node.mesh);
+		if (mesh != null && mesh.uploaded)
+		{
+			collision::Aabb3 world_box = mesh.bounds.transform_matrix(node.world);
+			bool in_view = frustum == null || frustum.contains(world_box);
+			if (!in_view)
+			{
+				foreach (&extra : extra_frustums)
+				{
+					if (extra.contains(world_box))
+					{
+						in_view = true;
+						break;
+					}
+				}
+			}
+			if (in_view) occ.rasterize_mesh(mesh, node.world);
+		}
+	}
+
+	sz count = self.nodes[id.index].children.len();
+	for (sz i = 0; i < count; i++)
+	{
+		NodeId child = self.nodes[id.index].children[i];
+		self.rasterize_occluder_branch(child, assets, frustum, extra_frustums, occ);
+	}
+}
+
+fn void Scene.cull_subtree(
+	&self,
+	CullCtx* ctx,
+	NodeId id,
+	FrustumHit cam_state,
+	FrustumHit light_state,
+	bool vol_rejected,
+	bool parent_occluded
+)
+{
+	Node* node = self.node(id);
+	if (node == null || !node.alive || !node.world_visible) return;
+
+	sz child_count = node.children.len();
+	if (child_count > 0)
+	{
+		if (node.subtree_drawables == 0) return;
+
+		if (node.has_subtree_box)
+		{
+			if (!vol_rejected && ctx.check_volumes && node.cull_volume != 0 && !node.subtree_has_cull_exempt)
+			{
+				ResolvedCullVolume* vol = &ctx.resolved[node.cull_volume - 1];
+				if (vol.shape != NONE && !cull_volume_contains(vol, node.subtree_box))
+				{
+					if (vol.cull_shadows)
+					{
+						self.volume_culled += node.subtree_drawables;
+						self.culled += node.subtree_drawables;
+						self.subtree_culled += node.subtree_drawables;
+						return;
+					}
+					vol_rejected = true;
+					cam_state = OUTSIDE;
+				}
+			}
+
+			if (cam_state == INTERSECT && ctx.frustum != null)
+			{
+				FrustumHit hit = ctx.frustum.classify(node.subtree_box);
+				if (hit == OUTSIDE && ctx.extra_frustums.len > 0)
+				{
+					foreach (&extra : ctx.extra_frustums)
+					{
+						FrustumHit eh = extra.classify(node.subtree_box);
+						if (eh != OUTSIDE)
+						{
+							hit = eh;
+							break;
+						}
+					}
+				}
+				cam_state = hit;
+			}
+
+			if (cam_state != OUTSIDE && ctx.occlusion != null && !node.subtree_has_occluder)
+			{
+				if (ctx.occlusion.is_box_occluded(node.subtree_box))
+				{
+					cam_state = OUTSIDE;
+					parent_occluded = true;
+				}
+			}
+
+			if (light_state == INTERSECT && ctx.light != null && !ctx.shadow_all)
+			{
+				if (!node.subtree_has_caster)
+				{
+					light_state = OUTSIDE;
+				}
+				else
+				{
+					light_state = ctx.light.classify(node.subtree_box);
+				}
+			}
+
+			if (cam_state == OUTSIDE && (light_state == OUTSIDE || !node.subtree_has_caster))
+			{
+				if (vol_rejected) self.volume_culled += node.subtree_drawables;
+				if (parent_occluded) self.occluded += node.subtree_drawables;
+				self.culled += node.subtree_drawables;
+				if (ctx.light != null) self.shadow_culled += node.subtree_drawables;
+				self.subtree_culled += node.subtree_drawables;
+				return;
+			}
+		}
+	}
+
+	if (node.has_cull_box)
+	{
+		GpuMesh* mesh = ctx.assets.mesh(node.asset, node.mesh);
+		if (mesh != null && mesh.uploaded)
+		{
+			collision::Aabb3 box = node.cull_box;
+			bool is_transparent = node.material < ctx.transparent.len && ctx.transparent[node.material];
+			SoftMesh* soft = self.physics.soft_for(id);
+
+			AssetId draw_asset = node.asset;
+			uint draw_mesh = node.mesh;
+			GpuMesh* draw_gpu = mesh;
+			LodChain* lod_chain = (ctx.check_lods && soft == null)
+				? find_lod_chain(self.mesh_lods.array_view(), node.asset, node.mesh) : null;
+
+			bool drop_self = false;
+			bool visible = cam_state != OUTSIDE;
+			bool node_vol_rejected = vol_rejected;
+			if (!node_vol_rejected && ctx.check_volumes && node.cull_volume != 0)
+			{
+				ResolvedCullVolume* vol = &ctx.resolved[node.cull_volume - 1];
+				if (vol.shape != NONE && !cull_volume_contains(vol, box))
+				{
+					self.volume_culled++;
+					if (vol.cull_shadows)
+					{
+						self.culled++;
+						drop_self = true;
+					}
+					else
+					{
+						node_vol_rejected = true;
+						visible = false;
+					}
+				}
+			}
+			else if (node_vol_rejected)
+			{
+				self.volume_culled++;
+			}
+
+			if (!drop_self)
+			{
+				if (visible && cam_state == INTERSECT && ctx.frustum != null)
+				{
+					visible = ctx.frustum.contains(box);
+					if (!visible)
+					{
+						foreach (&extra : ctx.extra_frustums)
+						{
+							if (extra.contains(box))
+							{
+								visible = true;
+								break;
+							}
+						}
+					}
+				}
+
+				float depth = ctx.near != null ? ctx.near.normal.dot(box.center()) + ctx.near.distance : 0.0f;
+				float dist_sq = 0.0f;
+				bool have_dist = false;
+				if (ctx.frustum != null && (node.cull_distance > 0.0f || node.shadow_cull_distance > 0.0f))
+				{
+					dist_sq = ctx.camera_eye != null
+						? aabb_distance_sq(box, *ctx.camera_eye)
+						: (depth > 0.0f ? depth * depth : 0.0f);
+					have_dist = true;
+					if (visible && node.cull_distance > 0.0f && dist_sq > node.cull_distance * node.cull_distance)
+					{
+						visible = false;
+					}
+				}
+
+				if (parent_occluded)
+				{
+					self.occluded++;
+				}
+				else if (visible && ctx.occlusion != null && node.occluder_kind == NONE)
+				{
+					if (ctx.occlusion.is_box_occluded(box))
+					{
+						visible = false;
+						self.occluded++;
+					}
+				}
+
+				if (!visible)
+				{
+					self.culled++;
+					bool material_casts = node.material >= ctx.casting.len || ctx.casting[node.material];
+					bool in_shadow_dist = node.shadow_cull_distance <= 0.0f || !have_dist
+						|| dist_sq <= node.shadow_cull_distance * node.shadow_cull_distance;
+					bool in_light = ctx.shadow_all
+						|| (ctx.light != null && (light_state == INSIDE
+							|| (light_state == INTERSECT && ctx.light.contains(box))));
+					if (!(material_casts && in_shadow_dist && in_light))
+					{
+						if (ctx.light != null) self.shadow_culled++;
+						drop_self = true;
+					}
+				}
+
+				if (!drop_self && lod_chain != null)
+				{
+					float r_world = 0.5f * (box.max - box.min).length();
+					float denom = depth > 1e-4f ? depth : 1e-4f;
+					float screen_h = (r_world * ctx.proj_y * self.lod_bias) / denom;
+					uint chosen = select_lod(lod_chain, screen_h, (uint)node.last_lod);
+					node.last_lod = (char)chosen;
+					if (chosen > 0)
+					{
+						LodEntry* entry = &lod_chain.levels[chosen - 1];
+						if (entry.mesh == NO_MESH)
+						{
+							if (visible)
+							{
+								self.culled++;
+							}
+							else if (ctx.light != null)
+							{
+								self.shadow_culled++;
+							}
+							drop_self = true;
+						}
+						else
+						{
+							GpuMesh* candidate = ctx.assets.mesh(entry.asset, entry.mesh);
+							if (candidate != null && candidate.uploaded)
+							{
+								draw_asset = entry.asset;
+								draw_mesh = entry.mesh;
+								draw_gpu = candidate;
+							}
+						}
+					}
+				}
+
+				if (!drop_self)
+				{
+					self.draws.push(
+						{
+							.asset = draw_asset,
+							.mesh = draw_mesh,
+							.material = node.material,
+							.key = bucket_key(draw_asset.index, draw_mesh),
+							.slot = id.index,
+							.order = draw_order(node.material, is_transparent),
+							.depth = depth,
+							.visible = visible,
+							.preskinned = node.preskinned && node.skin >= 0 && draw_gpu.has_skin,
+							.is_static = node.static_caster,
+							.soft = soft != null,
+						}
+					);
+				}
+			}
+		}
+	}
+
+	for (sz i = 0; i < child_count; i++)
+	{
+		NodeId child = self.nodes[id.index].children[i];
+		self.cull_subtree(ctx, child, cam_state, light_state, vol_rejected, parent_occluded);
+	}
+}
+
 <*
  Flattens, culls, sorts by bucket key, and writes one `Instance` per drawn node.
-
- The sort is what makes the bucketing exact rather than approximate: after it,
- every node sharing an `(asset, mesh)` key is contiguous, so a single linear scan
- produces the buckets and there is no map, no hash and no per-bucket allocation.
- It also means the cost is `n log n` in *instances* rather than anything in
- unique meshes — a scene of ten thousand distinct meshes buckets as cheaply as a
- scene of one repeated ten thousand times.
 
  @param transparent : `One bool per material index — whether that material blends. Empty is an opaque frame, and is what stats() passes.`
  @param near : `The camera's near plane, for the back-to-front sort. Null means no sort, which is stats()' configuration: a query has no camera to sort by.`
@@ -3151,7 +3832,10 @@ fn void Scene.build_draw_list(
 	bool shadow_all = false,
 	Frustum[] extra_frustums = { },
 	bool[] casting = { },
-	float proj_y = 0.0f
+	float proj_y = 0.0f,
+	Vec3* camera_eye = null,
+	Matrix4f* view_projection = null,
+	Matrix4f[] extra_view_projections = { }
 )
 {
 	self.draws.clear();
@@ -3160,248 +3844,134 @@ fn void Scene.build_draw_list(
 	self.culled = 0;
 	self.shadow_culled = 0;
 	self.volume_culled = 0;
+	self.subtree_culled = 0;
+	self.occluded = 0;
 
-	// Pre-resolve active subtree cull volumes to world space once per frame.
-	ResolvedCullVolume[MAX_CULL_VOLUMES] resolved;
-	bool check_volumes = !counts_only && self.cull_volume_count > 0;
-	if (check_volumes)
+	if (counts_only)
 	{
-		for (sz i = 0; i < MAX_CULL_VOLUMES; i++)
+		foreach (slot, &node : self.nodes)
 		{
-			CullVolume* src = &self.cull_volumes[i];
-			if (src.shape == NONE) continue;
-			Vec3 center  = src.center;
-			float radius = src.radius;
-			float y_min  = src.y_min;
-			float y_max  = src.y_max;
-			if (src.local_space)
-			{
-				Node* root = self.node(src.root);
-				if (root == null) continue;
-				center = transform_point(root.world, src.center);
-				Vec3 col_x = { root.world.m[0], root.world.m[1], root.world.m[2] };
-				Vec3 col_y = { root.world.m[4], root.world.m[5], root.world.m[6] };
-				Vec3 col_z = { root.world.m[8], root.world.m[9], root.world.m[10] };
-				float sx     = col_x.length();
-				float sy     = col_y.length();
-				float sz_len = col_z.length();
-				float scale_r = src.shape == CYLINDER
-					? math::max(sx, sz_len)
-					: math::max(sx, math::max(sy, sz_len));
-				radius = src.radius * scale_r;
-				if (y_min > -1e29f) y_min = transform_point(root.world, { src.center.x, y_min, src.center.z }).y;
-				if (y_max < 1e29f) y_max = transform_point(root.world, { src.center.x, y_max, src.center.z }).y;
-				if (src.y_min <= src.y_max && y_min > y_max) @swap(y_min, y_max);
-			}
-			resolved[i] = {
-				.shape = src.shape,
-				.cull_shadows = src.cull_shadows,
-				.center = center,
-				.radius_sq = radius * radius,
-				.y_min = y_min,
-				.y_max = y_max,
-			};
+			if (!node.alive || !node.world_visible) continue;
+			if (!node.asset.is_set() || node.mesh == NO_MESH) continue;
+			if (node.collision_only) continue;
+			GpuMesh* mesh = assets.mesh(node.asset, node.mesh);
+			if (mesh == null || !mesh.uploaded) continue;
+			bool is_transparent = node.material < transparent.len && transparent[node.material];
+			NodeId id = { (uint)slot, node.generation };
+			SoftMesh* soft = self.physics.soft_for(id);
+			self.draws.push(
+				{
+					.asset = node.asset,
+					.mesh = node.mesh,
+					.material = node.material,
+					.key = bucket_key(node.asset.index, node.mesh),
+					.slot = (uint)slot,
+					.order = draw_order(node.material, is_transparent),
+					.depth = 0.0f,
+					.visible = true,
+					.preskinned = node.preskinned && node.skin >= 0 && mesh.has_skin,
+					.is_static = node.static_caster,
+					.soft = soft != null,
+				}
+			);
 		}
 	}
-	bool check_lods = self.mesh_lods.len() > 0 && !counts_only && near != null && proj_y > 0.0f;
-
-	foreach (slot, &node : self.nodes)
+	else
 	{
-		if (!node.alive || !node.world_visible) continue;
-		if (!node.asset.is_set() || node.mesh == NO_MESH) continue;
-		// A collision proxy: in the spatial index and in no draw. Skipped here
-		// rather than filtered later, so it costs no instance, no bucket and no
-		// line in `stats().triangles` — see `Node.collision_only`.
-		if (node.collision_only) continue;
-
-		GpuMesh* mesh = assets.mesh(node.asset, node.mesh);
-		if (mesh == null) continue;
-		// Described but not on the device, which means an upload that failed: a node
-		// cannot exist without having retained the mesh, and retaining is what
-		// uploads. It draws nothing, the same answer a material whose texture would
-		// not decode gets.
-		if (!mesh.uploaded) continue;
-
-		// Read before the bounds because it decides whether the bounds are needed at
-		// all. An index past the end of the table is opaque: the table is exactly as
-		// long as `MeshPass.materials`, so past its end is an index that resolves to
-		// nothing and draws nothing anyway.
-		bool is_transparent = node.material < transparent.len && transparent[node.material];
-
-		// Free in a scene with no soft body in it, which is nearly every scene —
-		// `Physics.soft_for` returns on an empty list before it looks at anything.
-		NodeId id      = { (uint)slot, node.generation };
-		SoftMesh* soft = self.physics.soft_for(id);
-
-		AssetId draw_asset = node.asset;
-		uint draw_mesh     = node.mesh;
-		GpuMesh* draw_gpu  = mesh;
-		bool has_volume    = check_volumes && node.cull_volume != 0;
-		LodChain* lod_chain = (check_lods && soft == null)
-			? find_lod_chain(self.mesh_lods.array_view(), node.asset, node.mesh) : null;
-
-		// The world box has two readers and neither wants it unconditionally: the
-		// frustum test wants it when culling is on, and a transparent draw wants its
-		// centre for the depth sort whether culling is on or not. Computed once for
-		// both, and not at all in the case that has to stay free — an opaque draw in
-		// an unculled frame.
-		// 
-		// Conservative on purpose, unlike the measuring paths. A box that is too big
-		// keeps a draw that could have been skipped; a box that is too small drops
-		// geometry the camera can see. `world_mesh_bounds` would be tighter and
-		// would cost a pass over every vertex of every node every frame to save a
-		// handful of draws. The same slack is harmless in the sort: it moves a
-		// centre, and sorting centres is already an approximation.
-		float depth  = 0;
-		bool sorted  = is_transparent && near != null;
-		// True until something rejects it, which is what makes an unculled frame
-		// cost nothing: with no frustum and no light there is no box to compute and
-		// no test to run.
-		bool visible = true;
-		if (frustum != null || extra_frustums.len > 0 || light != null || shadow_all || sorted
-			|| has_volume || lod_chain != null)
+		// Pre-resolve active subtree cull volumes to world space once per frame.
+		ResolvedCullVolume[MAX_CULL_VOLUMES] resolved;
+		bool check_volumes = self.cull_volume_count > 0;
+		if (check_volumes)
 		{
-			// A skinned node is measured by the poses it can reach, not by the pose
-			// it was authored in. The bake unioned every joint matrix of every frame
-			// over the bind box, and using `mesh.bounds` instead would cull a
-			// character the moment an animation took a limb outside the box the
-			// modeller drew around the rest pose — which looks like a character that
-			// vanishes at certain camera angles during certain frames.
-			collision::Aabb3 local = mesh.bounds;
-			if (node.skin >= 0) local = self.skinned_box(assets, id, node.asset, local);
-			// A soft body is not the shape it was modelled as, and the mesh's own
-			// bounds describe the shape it stopped being. The box the solver
-			// measured this frame is the one it is actually drawn at.
-			if (soft != null) local = soft.bounds;
-
-			// A material with a vertex body draws geometry its own bounds do not
-			// contain, and the box is what the frustum is asked about — so the
-			// material says how far it moves things and the box grows by that much.
-			// Grown in *object* units before the transform rather than in world
-			// units after it, because the displacement in a body is object-space
-			// too: `displace` runs before the model matrix, so a body's
-			// `v.position + something` is scaled and turned by the node like the
-			// vertex it moved.
-			//
-			// Zero for every material that has no vertex body, so the common case
-			// adds one compare and no arithmetic.
-			if (node.material < margins.len && margins[node.material] > 0)
+			for (sz i = 0; i < MAX_CULL_VOLUMES; i++)
 			{
-				local = local.grow(margins[node.material]);
-			}
-			collision::Aabb3 box = local.transform_matrix(node.world);
-
-			// Subtree cull volume runs before frustum and shadow fallback so out-of-range
-			// regions drop from both passes without entering the sort or instance copy.
-			bool volume_rejected = false;
-			if (has_volume)
-			{
-				ResolvedCullVolume* vol = &resolved[node.cull_volume - 1];
-				if (vol.shape != NONE && !cull_volume_contains(vol, box))
+				CullVolume* src = &self.cull_volumes[i];
+				if (src.shape == NONE) continue;
+				Vec3 center  = src.center;
+				float radius = src.radius;
+				float y_min  = src.y_min;
+				float y_max  = src.y_max;
+				if (src.local_space)
 				{
-					self.volume_culled++;
-					if (vol.cull_shadows)
-					{
-						self.culled++;
-						continue;
-					}
-					volume_rejected = true;
+					Node* root = self.node(src.root);
+					if (root == null) continue;
+					center = transform_point(root.world, src.center);
+					Vec3 col_x = { root.world.m[0], root.world.m[1], root.world.m[2] };
+					Vec3 col_y = { root.world.m[4], root.world.m[5], root.world.m[6] };
+					Vec3 col_z = { root.world.m[8], root.world.m[9], root.world.m[10] };
+					float sx     = col_x.length();
+					float sy     = col_y.length();
+					float sz_len = col_z.length();
+					float scale_r = src.shape == CYLINDER
+						? math::max(sx, sz_len)
+						: math::max(sx, math::max(sy, sz_len));
+					radius = src.radius * scale_r;
+					if (y_min > -1e29f) y_min = transform_point(root.world, { src.center.x, y_min, src.center.z }).y;
+					if (y_max < 1e29f) y_max = transform_point(root.world, { src.center.x, y_max, src.center.z }).y;
+					if (src.y_min <= src.y_max && y_min > y_max) @swap(y_min, y_max);
 				}
-			}
-
-			if (volume_rejected)
-			{
-				visible = false;
-			}
-			else
-			{
-				visible = frustum == null || frustum.contains(box);
-				if (!visible)
-				{
-					foreach (extra : extra_frustums)
-					{
-						if (extra.contains(box))
-						{
-							visible = true;
-							break;
-						}
-					}
-				}
-			}
-			if (!visible) self.culled++;
-
-			// The second test, and the reason a draw can survive the first rejection.
-			// A caster the camera cannot see still throws a shadow into the frame, so
-			// the light's box gets its own say — but only for geometry that will
-			// actually be rasterised into the map. A blended material, or one with
-			// `castShadow` off, casts nothing (`MeshPass.casts_shadow`), so keeping such
-			// a draw the camera rejected would put an instance in the array neither pass
-			// will read.
-			if (!visible)
-			{
-				bool material_casts = node.material >= casting.len || casting[node.material];
-				bool casts = material_casts && (shadow_all || (light != null && light.contains(box)));
-				if (!casts)
-				{
-					if (light != null) self.shadow_culled++;
-					continue;
-				}
-			}
-			// Signed distance to the near plane: positive in front of the camera and
-			// larger the further away, so "farthest first" is a descending sort with
-			// no camera position anywhere in it. Opaque draws read it too, nearest
-			// first inside a bucket - see the comparator.
-			if (near != null) depth = near.normal.dot(box.center()) + near.distance;
-
-			// Pick mesh LOD by projected screen height fraction with ±8% hysteresis.
-			if (lod_chain != null)
-			{
-				float r_world  = 0.5f * (box.max - box.min).length();
-				float denom    = depth > 1e-4f ? depth : 1e-4f;
-				float screen_h = (r_world * proj_y * self.lod_bias) / denom;
-				uint chosen    = select_lod(lod_chain, screen_h, (uint)node.last_lod);
-				node.last_lod  = (char)chosen;
-				if (chosen > 0)
-				{
-					LodEntry* entry = &lod_chain.levels[chosen - 1];
-					if (entry.mesh == NO_MESH)
-					{
-						if (visible)
-						{
-							self.culled++;
-						}
-						else if (light != null)
-						{
-							self.shadow_culled++;
-						}
-						continue;
-					}
-					GpuMesh* candidate = assets.mesh(entry.asset, entry.mesh);
-					if (candidate != null && candidate.uploaded)
-					{
-						draw_asset = entry.asset;
-						draw_mesh  = entry.mesh;
-						draw_gpu   = candidate;
-					}
-				}
+				resolved[i] = {
+					.shape = src.shape,
+					.cull_shadows = src.cull_shadows,
+					.center = center,
+					.radius_sq = radius * radius,
+					.y_min = y_min,
+					.y_max = y_max,
+				};
 			}
 		}
 
-		self.draws.push(
+		self.update_subtree_bounds(assets, margins, casting);
+
+		OcclusionBuffer* active_occ = null;
+		if (frustum != null && self.occlusion_culling && self.occluder_count > 0 && view_projection != null
+			&& extra_view_projections.len < OCC_MAX_VIEWS)
+		{
+			if (self.occlusion == null) self.occlusion = mem::new(OcclusionBuffer);
+			Matrix4f[OCC_MAX_VIEWS] occ_views;
+			occ_views[0] = *view_projection;
+			uint vcount = 1;
+			if (extra_view_projections.len == 1)
 			{
-				.asset = draw_asset,
-				.mesh = draw_mesh,
-				.material = node.material,
-				.key = bucket_key(draw_asset.index, draw_mesh),
-				.slot = (uint)slot,
-				.order = draw_order(node.material, is_transparent),
-				.depth = depth,
-				.visible = visible,
-				.preskinned = node.preskinned && node.skin >= 0 && draw_gpu.has_skin,
-				.is_static = node.static_caster,
-				.soft = soft != null,
+				occ_views[1] = extra_view_projections[0];
+				vcount = 2;
 			}
-		);
+			self.occlusion.begin(occ_views[:vcount]);
+			if (self.root.is_set())
+			{
+				self.rasterize_occluder_branch(self.root, assets, frustum, extra_frustums, self.occlusion);
+			}
+			if (self.occlusion.rasterized_occluders > 0)
+			{
+				self.occlusion.build_pyramids();
+				active_occ = self.occlusion;
+			}
+		}
+		else if (self.occlusion != null)
+		{
+			self.occlusion.view_count = 0;
+			self.occlusion.rasterized_occluders = 0;
+		}
+
+		CullCtx ctx = {
+			.assets = assets,
+			.frustum = frustum,
+			.extra_frustums = extra_frustums,
+			.light = light,
+			.near = near,
+			.camera_eye = camera_eye,
+			.occlusion = active_occ,
+			.transparent = transparent,
+			.casting = casting,
+			.resolved = &resolved[0],
+			.shadow_all = shadow_all,
+			.check_volumes = check_volumes,
+			.check_lods = self.mesh_lods.len() > 0 && near != null && proj_y > 0.0f,
+			.proj_y = proj_y,
+		};
+		FrustumHit init_cam = frustum != null ? INTERSECT : INSIDE;
+		FrustumHit init_light = shadow_all ? INSIDE : (light != null ? INTERSECT : OUTSIDE);
+		if (self.root.is_set()) self.cull_subtree(&ctx, self.root, init_cam, init_light, false, false);
 	}
 
 	if (self.draws.len() == 0) return;
@@ -3574,7 +4144,21 @@ fn void Scene.build_draw_list(
 		// comparator that makes "how many" the same number as "how many at the
 		// front". `static_first` is the size of cell 0 — the visible copies that are
 		// not static — which is exactly where cell 1 begins.
-		if (draw.visible) bucket.visible++;
+		if (draw.visible)
+		{
+			if (bucket.visible == 0)
+			{
+				bucket.cull_volume = node.cull_volume;
+				bucket.flipped_winding = linear_determinant(node.world) < 0.0f;
+			}
+			else if (bucket.cull_volume != node.cull_volume)
+			{
+				// Mixed volumes in one bucket: keep GPU volume test conservative (disabled).
+				bucket.cull_volume = 0;
+			}
+			if (node.occluder_kind != NONE) bucket.has_occluder = true;
+			bucket.visible++;
+		}
 		if (draw.visible && !draw.is_static) bucket.static_first++;
 		if (draw.is_static) bucket.static_count++;
 	}
@@ -3683,6 +4267,8 @@ fn SceneStats Scene.stats(&self, Assets* assets)
 		.culled_last_frame = self.culled_last_frame,
 		.shadow_culled_last_frame = self.shadow_culled_last_frame,
 		.volume_culled_last_frame = self.volume_culled_last_frame,
+		.subtree_culled_last_frame = self.subtree_culled_last_frame,
+		.occluded_last_frame = self.occluded_last_frame,
 		// Copied out rather than recounted: they are what the sweeps since the last
 		// tick actually did, and nothing this call does adds to them.
 		.sweep = self.sweep,

@@ -628,6 +628,28 @@ export class Scene extends Object3D {
 		H.lodBiasSet(this._sid, bias);
 	}
 
+	// Toggle stereo-safe software occluder culling for this scene (default true; zero cost when no occluders exist).
+	get occlusionCulling() {
+		this._check();
+		return !!H.occlusionCullingGet(this._sid);
+	}
+
+	set occlusionCulling(v) {
+		this._check();
+		H.occlusionCullingSet(this._sid, !!v);
+	}
+
+	// Toggle GPU compute cluster and instance culling for this scene (default true).
+	get gpuCulling() {
+		this._check();
+		return !!H.gpuCullingGet(this._sid);
+	}
+
+	set gpuCulling(v) {
+		this._check();
+		H.gpuCullingSet(this._sid, !!v);
+	}
+
 	// Register up to 4 fallback LOD tiers for a base Mesh, Geometry, or MeshRef:
 	// `scene.setLods(baseMesh, [{ mesh: lod1, minSize: 0.15 }, { mesh: null, minSize: 0.02 }])`.
 	// `mesh: null` small-feature-culls instances smaller than `minSize`.

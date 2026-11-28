@@ -86,6 +86,15 @@
   something still draws with it leaves the number where it was.
 - `culledLastFrame` — Instances the camera frustum dropped in the last `render()`. Meaningful with
   shadows on: the shadow pass has its own draw list against the light's box.
+- `subtreeCulled` — Drawables skipped in whole-subtree hierarchy prunes (off-frustum, off-volume,
+  or occluded parent groups) during the last `render()`.
+- `occludedCulled` — Drawables dropped by software occluders during the last `render()`.
+- `gpuClustersCulled` — 64-triangle mesh clusters dropped by GPU compute culling (frustum,
+  `CullVolume`, backface normal cone, or software occluder pyramid) on the last completed frame slot.
+- `gpuInstancesCulled` — Instances dropped by GPU compute instance culling / density thinning on the
+  last completed frame slot.
+- `indirectDraws` — Buckets dispatched through GPU compute culling and drawn via
+  `vkCmdDrawIndexedIndirect` on the last `render()`.
 - `shadowCulled` — Instances neither pass drew — outside the camera frustum and outside the light's
   box. 0 with shadows off, and smaller than `culledLastFrame`, since a caster the camera cannot see
   is still drawn into the map.

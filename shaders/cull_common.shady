@@ -1,0 +1,144 @@
+// Shared GPU culling tests: stereo frustum, world-space CullVolume, and 128x64
+// 7-level software occluder Hi-Z pyramid (matching `src/scene/occlusion.c3`).
+
+const uint OCC_W = 128u;
+const uint OCC_H = 64u;
+const uint OCC_TOTAL_TEXELS = 10922u;
+
+fn uint occ_mip_offset(uint mip)
+{
+	if (mip == 0u) return 0u;
+	if (mip == 1u) return 8192u;
+	if (mip == 2u) return 10240u;
+	if (mip == 3u) return 10752u;
+	if (mip == 4u) return 10880u;
+	if (mip == 5u) return 10912u;
+	return 10920u;
+}
+
+fn float4 cull_project_clip(float4x4 m, float3 p)
+{
+	return m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3];
+}
+
+fn bool sphere_in_frustum(CullFrame* frame, float3 center, float radius)
+{
+	if (frame.view_count == 0u) return true;
+	bool in0 = true;
+	for (uint i = 0u; i < 6u; i++)
+	{
+		float4 pl = frame.planes0[i];
+		if (dot(pl.xyz, center) + pl.w < -radius)
+		{
+			in0 = false;
+			break;
+		}
+	}
+	if (in0) return true;
+	if (frame.view_count < 2u) return false;
+	for (uint i = 0u; i < 6u; i++)
+	{
+		float4 pl = frame.planes1[i];
+		if (dot(pl.xyz, center) + pl.w < -radius) return false;
+	}
+	return true;
+}
+
+fn bool sphere_in_volume(CullFrame* frame, uint vol_slot, float3 center, float radius)
+{
+	if (vol_slot == 0u) return true;
+	uint idx = vol_slot - 1u;
+	float4 vc = frame.vol_center[idx];
+	float4 vp = frame.vol_params[idx];
+	float shape = vp.x;
+	if (shape < 0.5) return true;
+	float vr = sqrt(max(vc.w, 0.0)) + radius;
+	if (shape < 1.5)
+	{
+		// Sphere volume
+		float3 d = center - vc.xyz;
+		return dot(d, d) <= vr * vr;
+	}
+	// Cylinder volume
+	if (vp.y <= vp.z && (center.y + radius < vp.y || center.y - radius > vp.z)) return false;
+	float2 d = center.xz - vc.xz;
+	return dot(d, d) <= vr * vr;
+}
+
+fn bool sphere_occluded_view(CullFrame* frame, uint view, float3 center, float radius)
+{
+	float4x4 vp = view == 0u ? frame.vp0 : frame.vp1;
+	float3 bmin = center - float3(radius, radius, radius);
+	float3 bmax = center + float3(radius, radius, radius);
+
+	float min_x = 1e30;
+	float max_x = -1e30;
+	float min_y = 1e30;
+	float max_y = -1e30;
+	float min_z = 1.0;
+
+	for (uint c = 0u; c < 8u; c++)
+	{
+		float3 p = float3(
+			(c & 1u) != 0u ? bmax.x : bmin.x,
+			(c & 2u) != 0u ? bmax.y : bmin.y,
+			(c & 4u) != 0u ? bmax.z : bmin.z
+		);
+		float4 clip = cull_project_clip(vp, p);
+		if (clip.w <= 1e-4 || clip.z <= 0.0) return false;
+		float inv_w = 1.0 / clip.w;
+		float sx = (clip.x * inv_w * 0.5 + 0.5) * 128.0;
+		float sy = (clip.y * inv_w * 0.5 + 0.5) * 64.0;
+		float sz = clip.z * inv_w;
+		min_x = min(min_x, sx);
+		max_x = max(max_x, sx);
+		min_y = min(min_y, sy);
+		max_y = max(max_y, sy);
+		min_z = min(min_z, sz);
+	}
+
+	if (max_x <= 0.0 || min_x >= 128.0 || max_y <= 0.0 || min_y >= 64.0) return true;
+
+	// 1-pixel expanded guard band matching `src/scene/occlusion.c3`.
+	int x0 = clamp((int)floor(min_x) - 1, 0, 127);
+	int x1 = clamp((int)ceil(max_x), x0, 127);
+	int y0 = clamp((int)floor(min_y) - 1, 0, 63);
+	int y1 = clamp((int)ceil(max_y), y0, 63);
+
+	uint span = (uint)max(x1 - x0 + 1, y1 - y0 + 1);
+	uint mip = 0u;
+	while (mip < 6u && span > 2u)
+	{
+		span = (span + 1u) >> 1u;
+		mip = mip + 1u;
+	}
+
+	uint mw = OCC_W >> mip;
+	uint mh = OCC_H >> mip;
+	uint mx0 = (uint)x0 >> mip;
+	uint mx1 = min((uint)x1 >> mip, mw - 1u);
+	uint my0 = (uint)y0 >> mip;
+	uint my1 = min((uint)y1 >> mip, mh - 1u);
+
+	uint base = view * OCC_TOTAL_TEXELS + occ_mip_offset(mip);
+	float max_occ = 0.0;
+	for (uint y = my0; y <= my1; y++)
+	{
+		uint row = base + y * mw;
+		for (uint x = mx0; x <= mx1; x++)
+		{
+			float d = frame.occ_pyramid[row + x];
+			if (d > max_occ) max_occ = d;
+		}
+	}
+
+	return min_z > max_occ + 1e-4;
+}
+
+fn bool sphere_occluded(CullFrame* frame, float3 center, float radius)
+{
+	if (frame.occ_view_count == 0u) return false;
+	if (!sphere_occluded_view(frame, 0u, center, radius)) return false;
+	if (frame.occ_view_count > 1u && !sphere_occluded_view(frame, 1u, center, radius)) return false;
+	return true;
+}

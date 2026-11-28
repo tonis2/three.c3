@@ -413,6 +413,9 @@ struct MeshPass
 	Lightmap lightmap;
 	// Reusable buffers for GPU-direct `mesh.bakeTexture()` calls (`render/bake.c3`).
 	TextureBaker texture_baker;
+	// GPU compute cluster/instance culling (`render/gpu_cull.c3`).
+	GpuCull gpu_cull;
+	uint prepared_slot;
 	<*
 	 Integrate area lights numerically instead of through the fit.
 
@@ -546,6 +549,7 @@ fn MeshPass? MeshPass.init(&self, Gpu* gpu, Target* target)
 	self.soft_offsets.init(mem, INITIAL_INSTANCES);
 	// Beside it, sized the same and rewritten every frame for the same reason.
 	self.draw_indices.init(mem, INITIAL_INSTANCES);
+	self.gpu_cull.init();
 	// Off, at the default size, with the default bias and intensity. A function
 	// rather than four assignments here, because `new three.Scene()` restores the
 	// same four and two spellings of a default drift.
@@ -1322,6 +1326,7 @@ fn void? MeshPass.prepare(&self, Gpu* gpu, vk::CommandBuffer cmd, Target* target
 		// construction rather than by two agreeing derivations.
 		Matrix4f[] extra_projections = alloc::new_array(tmem, Matrix4f, (sz)self.prepared_views.len());
 		foreach (i, view : self.prepared_views) extra_projections[i] = view.view_projection;
+		Vec3 eye = self.camera.eye();
 		self.scene.update(
 			&self.assets,
 			view_projection,
@@ -1332,7 +1337,8 @@ fn void? MeshPass.prepare(&self, Gpu* gpu, vk::CommandBuffer cmd, Target* target
 			&copies,
 			self.point_shadows.live,
 			extra_projections,
-			casting
+			casting,
+			camera_eye: &eye
 		);
 	};
 	if (self.scene.buckets.len() == 0)
@@ -1418,6 +1424,8 @@ fn void? MeshPass.prepare(&self, Gpu* gpu, vk::CommandBuffer cmd, Target* target
 	// offsets it writes are what `FLAG_PRESKINNED` means — so a record built first
 	// would name last frame's buffer.
 	self.build_draw_records(slot);
+	self.prepared_slot = slot;
+	self.record_gpu_cull(gpu, cmd, slot)!;
 
 	// Last, because it is the only decision here that needs the finished draw
 	// list: which shape the shadow pass takes follows from how many casters are
@@ -1881,13 +1889,17 @@ fn void DrawState.depth(&self, vk::CommandBuffer cmd, bool write, vk::CompareOp 
 	self.depth_known = true;
 }
 
+fn void DrawState.index_raw(&self, vk::CommandBuffer cmd, vk::Buffer buffer, vk::IndexType type)
+{
+	if (self.index_buffer == buffer && self.index_type == type) return;
+	vk::cmdBindIndexBuffer(cmd, buffer, 0, type);
+	self.index_buffer = buffer;
+	self.index_type = type;
+}
+
 fn void DrawState.index(&self, vk::CommandBuffer cmd, GpuMesh* mesh)
 {
-	vk::IndexType type = mesh.index_type();
-	if (self.index_buffer == mesh.indices.buffer && self.index_type == type) return;
-	vk::cmdBindIndexBuffer(cmd, mesh.indices.buffer, 0, type);
-	self.index_buffer = mesh.indices.buffer;
-	self.index_type = type;
+	self.index_raw(cmd, mesh.indices.buffer, mesh.index_type());
 }
 
 <*
@@ -2027,12 +2039,18 @@ fn void MeshPass.record_view(&self, vk::CommandBuffer cmd, vk::Rect2D rect,
 		bool prepassed = use_prepass && self.prepassed(material);
 		state.depth(cmd, !prepassed && pipeline.state.depth_write, prepassed ? COMPARE_OP_EQUAL : COMPARE_OP_LESS_OR_EQUAL);
 
+		BucketCull bc = (self.gpu_cull.active && i < self.gpu_cull.buckets.len())
+			? self.gpu_cull.buckets[i] : (BucketCull) { };
+		ulong inst_addr = bc.kind == INSTANCES
+			? bc.instance_address
+			: self.instance_address + (ulong)bucket.first * Instance::size;
+
 		// Offset on the CPU rather than passed as a base index: the shader reads
 		// instance zero of its own slice, and `push.draw[0]` is always this
 		// bucket's record whatever else is in the buffer.
 		MeshPush push = {
 			.frame = (FrameBlock*)frame_address,
-			.instances = (Instance*)(instance_address + (ulong)bucket.first * Instance::size),
+			.instances = (Instance*)inst_addr,
 			.draw = (DrawRecord*)(draw_address + (ulong)at * DrawRecord::size),
 		};
 		ulong table = material.table.len > 0 ? self.table_address + (ulong)material.table_offset : 0;
@@ -2040,8 +2058,27 @@ fn void MeshPass.record_view(&self, vk::CommandBuffer cmd, vk::Rect2D rect,
 
 		// Index binding is independent of vertex bindings, which is why the pass can
 		// have an index buffer and no vertex input state at all.
-		state.index(cmd, mesh);
-		vk::cmdDrawIndexed(cmd, mesh.index_count, bucket.visible, 0, 0, 0);
+		if (bc.kind == CLUSTERS)
+		{
+			uint cslot = self.prepared_slot;
+			state.index_raw(cmd, self.gpu_cull.index_buffers[cslot].buffer, INDEX_TYPE_UINT32);
+			vk::cmdDrawIndexedIndirect(cmd, self.gpu_cull.indirect_buffers[cslot].buffer,
+				(ulong)bc.indirect_index * vk::DrawIndexedIndirectCommand::size, 1,
+				(uint)vk::DrawIndexedIndirectCommand::size);
+		}
+		else if (bc.kind == INSTANCES)
+		{
+			uint cslot = self.prepared_slot;
+			state.index(cmd, mesh);
+			vk::cmdDrawIndexedIndirect(cmd, self.gpu_cull.indirect_buffers[cslot].buffer,
+				(ulong)bc.indirect_index * vk::DrawIndexedIndirectCommand::size, 1,
+				(uint)vk::DrawIndexedIndirectCommand::size);
+		}
+		else
+		{
+			state.index(cmd, mesh);
+			vk::cmdDrawIndexed(cmd, mesh.index_count, bucket.visible, 0, 0, 0);
+		}
 		self.drawn_calls++;
 		self.drawn_instances += bucket.visible;
 		self.drawn_triangles += (ulong)mesh.index_count / 3 * bucket.visible;
@@ -2224,8 +2261,40 @@ fn uint MeshPass.record_prepass_draws(&self, vk::CommandBuffer cmd, Matrix4f vie
 		}
 		state.cull_mode(cmd, material.cull);
 
-		recorded += self.draw_casters(cmd, pipeline, mesh, bucket, at, 0, bucket.visible, view_projection,
-			view_cameras: view_cameras, state: &state);
+		BucketCull bc = (self.gpu_cull.active && i < self.gpu_cull.buckets.len())
+			? self.gpu_cull.buckets[i] : (BucketCull) { };
+		if (bc.kind != NONE)
+		{
+			uint cslot = self.prepared_slot;
+			ulong inst_addr = bc.kind == INSTANCES
+				? bc.instance_address
+				: self.instance_address + (ulong)bucket.first * Instance::size;
+			ShadowPush push = {
+				.frame = (FrameBlock*)self.frame_address,
+				.instances = (Instance*)inst_addr,
+				.draw = (DrawRecord*)(self.draw_address + (ulong)at * DrawRecord::size),
+				.view_cameras = view_cameras ? 1 : 0,
+				.projection = view_projection,
+			};
+			vk::cmdPushConstants(cmd, pipeline.layout, pipeline.shader.stages, 0, pipeline.shader.push_size, &push);
+			if (bc.kind == CLUSTERS)
+			{
+				state.index_raw(cmd, self.gpu_cull.index_buffers[cslot].buffer, INDEX_TYPE_UINT32);
+			}
+			else
+			{
+				state.index(cmd, mesh);
+			}
+			vk::cmdDrawIndexedIndirect(cmd, self.gpu_cull.indirect_buffers[cslot].buffer,
+				(ulong)bc.indirect_index * vk::DrawIndexedIndirectCommand::size, 1,
+				(uint)vk::DrawIndexedIndirectCommand::size);
+			recorded++;
+		}
+		else
+		{
+			recorded += self.draw_casters(cmd, pipeline, mesh, bucket, at, 0, bucket.visible, view_projection,
+				view_cameras: view_cameras, state: &state);
+		}
 	}
 	return recorded;
 }
@@ -2483,6 +2552,9 @@ fn void MeshPass.fold_frame_key(&self, uint slot, FrameBlock* frame)
 	key = @hash_value(key, self.shadows.draws);
 	key = @hash_value(key, self.prepass.live);
 	key = @hash_value(key, self.prepass.draws);
+	key = @hash_value(key, self.scene.gpu_culling);
+	key = @hash_value(key, self.scene.occlusion_culling);
+	key = @hash_value(key, self.gpu_cull.active);
 	key = @hash_value(key, self.ambient_occlusion.live);
 	key = @hash_value(key, self.point_shadows.live);
 	// A shadow view the atlas could not fit this frame is one still owing an
@@ -4047,6 +4119,39 @@ fn bool MeshPass.material_replace_base_color(&self, uint index)
 }
 
 <*
+ Sets the deterministic GPU instance culling density (`0..1`, default `1.0`).
+ Values below `1.0` drop instances in compute before vertex shading.
+
+ @return? MATERIAL_UNKNOWN : "No such material, or a built-in one every node shares"
+*>
+fn void? MeshPass.set_material_cull_density(&self, uint index, float density)
+{
+	Material* material = self.editable(index)!;
+	material.one_minus_cull_density = 1.0f - math::clamp(density, 0.0f, 1.0f);
+}
+
+<* Returns `material`'s GPU instance culling density in `[0, 1]`. *>
+fn float MeshPass.material_cull_density(&self, uint index)
+{
+	Material* material = self.material(index);
+	return material != null ? material.cull_density() : 1.0f;
+}
+
+<*
+ Sets or clears the optional sliding-map tile-space anchor used by GPU density thinning
+ (`pos = [x, y, z]`, `turn = [cos(a), sin(a), invScale]`).
+
+ @return? MATERIAL_UNKNOWN : "No such material, or a built-in one every node shares"
+*>
+fn void? MeshPass.set_material_cull_density_transform(&self, uint index, bool anchored, float[3] pos = { }, float[3] turn = { 1, 0, 1 })
+{
+	Material* material = self.editable(index)!;
+	material.cull_density_anchored = anchored;
+	material.cull_density_pos = { pos[0], pos[1], pos[2], 0.0f };
+	material.cull_density_turn = { turn[0], turn[1], turn[2], 0.0f };
+}
+
+<*
  Clears `material.uvVariants` before appending rows via `add_material_uv_variant`.
 
  @return? MATERIAL_UNKNOWN : `No such material, or a built-in one every node shares.`
@@ -4477,6 +4582,7 @@ fn void MeshPass.free(&self, Gpu* gpu)
 	self.ltc.free(gpu);
 	self.lightmap.free(gpu);
 	self.texture_baker.free();
+	self.gpu_cull.free(gpu);
 	self.prepass.free(gpu);
 	self.posed_offsets.free();
 	self.soft_offsets.free();

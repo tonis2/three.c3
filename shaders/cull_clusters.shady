@@ -1,0 +1,119 @@
+// Compute sub-object cluster/meshlet culling pass (`src/shader/cull.c3`).
+//
+// Dispatched with one 64-thread workgroup per 64-triangle cluster. Thread 0 tests
+// the cluster's world sphere and outward normal cone against CullVolume, stereo
+// frustums, stereo backface cones (FrontSide only), and the 128x64 software
+// occluder Hi-Z pyramid. Surviving clusters compact their indices into a uint32
+// buffer and increment `VkDrawIndexedIndirectCommand.indexCount`.
+
+import "cull_common.shady";
+
+const uint CULL_CLUSTER_SHORT_INDICES = 1u;
+const uint CULL_CLUSTER_BACKFACE      = 2u;
+const uint CULL_CLUSTER_SKIP_OCC      = 4u;
+
+shared uint s_cluster[4]; // [0]=visible, [1]=base_out, [2]=first_index, [3]=index_count
+
+struct ComputeIn
+{
+	uint3 group @builtin(workgroup_id);
+	uint3 local @builtin(local_invocation_id);
+}
+
+fn bool cone_backfacing(float3 world_center, float world_radius, float3 world_axis, float cutoff, float3 eye)
+{
+	float3 v = world_center - eye;
+	float dist = length(v);
+	return dot(v, world_axis) > cutoff * dist + (1.0 + cutoff) * world_radius;
+}
+
+fn void computeMain(ComputeIn input) @compute @threads(64, 1, 1)
+{
+	uint cid = input.group.x;
+	uint tid = input.local.x;
+	if (cid >= push.cluster_count) return;
+
+	if (tid == 0u)
+	{
+		float4 sphere = push.clusters[cid].sphere;
+		float4 cone = push.clusters[cid].cone;
+		uint first_index = push.clusters[cid].first_index;
+		uint index_count = push.clusters[cid].index_count;
+
+		float4x4 model = push.instance[0].model;
+		float3 world_center = model[0].xyz * sphere.x + model[1].xyz * sphere.y
+			+ model[2].xyz * sphere.z + model[3].xyz;
+		float max_scale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));
+		float world_radius = (sphere.w + push.margin) * max_scale;
+
+		bool keep = true;
+		if (keep && !sphere_in_volume(push.frame, push.vol_slot, world_center, world_radius)) keep = false;
+		if (keep && !sphere_in_frustum(push.frame, world_center, world_radius)) keep = false;
+
+		if (keep && (push.flags & CULL_CLUSTER_BACKFACE) != 0u && cone.w < 1.0)
+		{
+			float4x4 nmat = push.instance[0].normal;
+			float3 axis = nmat[0].xyz * cone.x + nmat[1].xyz * cone.y + nmat[2].xyz * cone.z;
+			float alen = length(axis);
+			if (alen > 1e-5)
+			{
+				axis = axis * (1.0 / alen);
+				bool back0 = cone_backfacing(world_center, world_radius, axis, cone.w, push.frame[0].eye0.xyz);
+				if (back0)
+				{
+					if (push.frame[0].view_count < 2u
+						|| cone_backfacing(world_center, world_radius, axis, cone.w, push.frame[0].eye1.xyz))
+					{
+						keep = false;
+					}
+				}
+			}
+		}
+
+		if (keep && (push.flags & CULL_CLUSTER_SKIP_OCC) == 0u)
+		{
+			if (sphere_occluded(push.frame, world_center, world_radius)) keep = false;
+		}
+
+		if (keep)
+		{
+			s_cluster[0] = 1u;
+			s_cluster[1] = InterlockedAdd(push.indirect_cmd[0], index_count);
+			s_cluster[2] = first_index;
+			s_cluster[3] = index_count;
+		}
+		else
+		{
+			s_cluster[0] = 0u;
+			s_cluster[1] = 0u;
+			s_cluster[2] = 0u;
+			s_cluster[3] = 0u;
+			InterlockedAdd(push.culled_counter[0], 1u);
+		}
+	}
+
+	barrier();
+
+	if (s_cluster[0] == 0u) return;
+
+	uint base_out = s_cluster[1];
+	uint first_index = s_cluster[2];
+	uint index_count = s_cluster[3];
+	bool is_short = (push.flags & CULL_CLUSTER_SHORT_INDICES) != 0u;
+
+	for (uint k = tid; k < index_count; k = k + 64u)
+	{
+		uint src_i = first_index + k;
+		uint v;
+		if (is_short)
+		{
+			uint word = push.src_indices[src_i >> 1u];
+			v = (src_i & 1u) != 0u ? (word >> 16u) : (word & 0xffffu);
+		}
+		else
+		{
+			v = push.src_indices[src_i];
+		}
+		push.dst_indices[base_out + k] = v;
+	}
+}

@@ -110,6 +110,9 @@ export class Object3D {
 		// Cached subtree cull volume and opt-out flag, replayed in `_materialize`.
 		this._cullVolume = null;
 		this._cullExempt = false;
+		this._cullDistance = 0;
+		this._shadowCullDistance = 0;
+		this._occluder = null;
 		// Whether this object is collision geometry — see the accessor. On by
 		// default, because the surprising answer is a wall walked through
 		// rather than a pickup that blocks.
@@ -284,6 +287,28 @@ export class Object3D {
 		if (this._h !== null) this._h.setCullExempt(this._cullExempt);
 	}
 
+	// Maximum camera distance in metres before this object is camera-culled (0 = unlimited).
+	get cullDistance() { return this._cullDistance; }
+	set cullDistance(v) {
+		const d = +v;
+		if (!Number.isFinite(d) || d < 0) {
+			throw new RangeError(`cullDistance must be a non-negative finite number, got ${v}`);
+		}
+		this._cullDistance = d;
+		if (this._h !== null) this._h.setCullDistance(d);
+	}
+
+	// Maximum camera distance in metres for retaining off-camera shadow casters (0 = unlimited).
+	get shadowCullDistance() { return this._shadowCullDistance; }
+	set shadowCullDistance(v) {
+		const d = +v;
+		if (!Number.isFinite(d) || d < 0) {
+			throw new RangeError(`shadowCullDistance must be a non-negative finite number, got ${v}`);
+		}
+		this._shadowCullDistance = d;
+		if (this._h !== null) this._h.setShadowCullDistance(d);
+	}
+
 	// Clip this object's subtree to a world- or local-space sphere or cylinder.
 	// Siblings outside this subtree (such as VR hands or menus) are untouched.
 	setCullVolume(options) {
@@ -369,6 +394,77 @@ export class Object3D {
 		this._cullVolume = null;
 		if (this._h !== null) this._h.clearCullVolume();
 		return this;
+	}
+
+	// Whether this object contributes a solid occluder to software occlusion culling.
+	get occluder() { return this._occluder !== null; }
+	set occluder(v) {
+		if (!v) this.clearOccluder();
+		else this.setOccluder(v);
+	}
+
+	// Mark this object as a conservative software occluder (box or low-poly mesh).
+	// Accepts `true`, `{ mode: 'box', inset }`, `{ mode: 'mesh' }`, `{ min, max, inset }`,
+	// or `{ center, size, inset }`. Pass `false`/`null` or call `clearOccluder()` to remove.
+	setOccluder(options = true) {
+		if (options === false || options === null) return this.clearOccluder();
+		if (options === true) {
+			this._occluder = { kind: 'box', min: [0, 0, 0], max: [0, 0, 0], custom: false, inset: 0 };
+		} else if (typeof options === 'object' && !Array.isArray(options)) {
+			const ALLOWED = ['mode', 'min', 'max', 'center', 'size', 'inset'];
+			for (const key of Object.keys(options)) {
+				if (!ALLOWED.includes(key)) {
+					throw new TypeError(`setOccluder(): unknown option '${key}' — takes: ${ALLOWED.join(', ')}`);
+				}
+			}
+			const mode = options.mode ?? 'box';
+			if (mode === 'mesh') {
+				this._occluder = { kind: 'mesh' };
+			} else if (mode === 'box') {
+				const inset = options.inset === undefined ? 0 : +options.inset;
+				if (!Number.isFinite(inset) || inset < 0) {
+					throw new RangeError(`setOccluder(): inset must be a non-negative finite number, got ${options.inset}`);
+				}
+				if (options.min !== undefined || options.max !== undefined) {
+					const minP = asTriple(options.min, 'setOccluder() min');
+					const maxP = asTriple(options.max, 'setOccluder() max');
+					if (!(minP[0] < maxP[0] && minP[1] < maxP[1] && minP[2] < maxP[2])) {
+						throw new RangeError('setOccluder(): min must be strictly less than max on all axes');
+					}
+					this._occluder = { kind: 'box', min: minP, max: maxP, custom: true, inset };
+				} else if (options.size !== undefined) {
+					const sz = asTriple(options.size, 'setOccluder() size');
+					if (!(sz[0] > 0 && sz[1] > 0 && sz[2] > 0)) {
+						throw new RangeError('setOccluder(): size components must be positive finite numbers');
+					}
+					const c = options.center !== undefined ? asTriple(options.center, 'setOccluder() center') : [0, 0, 0];
+					const minP = [c[0] - sz[0] * 0.5, c[1] - sz[1] * 0.5, c[2] - sz[2] * 0.5];
+					const maxP = [c[0] + sz[0] * 0.5, c[1] + sz[1] * 0.5, c[2] + sz[2] * 0.5];
+					this._occluder = { kind: 'box', min: minP, max: maxP, custom: true, inset };
+				} else {
+					this._occluder = { kind: 'box', min: [0, 0, 0], max: [0, 0, 0], custom: false, inset };
+				}
+			} else {
+				throw new TypeError(`setOccluder(): mode must be 'box' or 'mesh', got ${JSON.stringify(mode)}`);
+			}
+		} else {
+			throw new TypeError('setOccluder() wants true, false, or an options object');
+		}
+		if (this._h !== null) this._pushOccluder(this._h);
+		return this;
+	}
+
+	clearOccluder() {
+		this._occluder = null;
+		if (this._h !== null) this._h.clearOccluder();
+		return this;
+	}
+
+	_pushOccluder(h) {
+		const o = this._occluder;
+		if (o === null) return;
+		if (o.kind === 'mesh') h.setOccluderMesh();
+		else h.setOccluderBox(o.min[0], o.min[1], o.min[2], o.max[0], o.max[1], o.max[2], o.custom, o.inset);
 	}
 
 	// What this object draws, or null for a group. Overridden by Mesh.
@@ -695,6 +791,9 @@ export class Object3D {
 		this._flush();
 		if (!this._visible) h.setVisible(false);
 		if (this._cullExempt) h.setCullExempt(true);
+		if (this._cullDistance > 0) h.setCullDistance(this._cullDistance);
+		if (this._shadowCullDistance > 0) h.setShadowCullDistance(this._shadowCullDistance);
+		if (this._occluder !== null) this._pushOccluder(h);
 		if (this._cullVolume !== null) {
 			const v = this._cullVolume;
 			h.setCullVolume(

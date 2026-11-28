@@ -49,6 +49,9 @@ fn void? JsRuntime.bind_shader_verbs(&self, js::Value host)
 	self.js.@bind(host, "getCastShadow", &js_get_cast_shadow, self)!;
 	self.js.@bind(host, "setReplaceBaseColor", &js_set_replace_base_color, self)!;
 	self.js.@bind(host, "getReplaceBaseColor", &js_get_replace_base_color, self)!;
+	self.js.@bind(host, "setCullDensity", &js_set_cull_density, self)!;
+	self.js.@bind(host, "getCullDensity", &js_get_cull_density, self)!;
+	self.js.@bind(host, "setCullDensityTransform", &js_set_cull_density_transform, self)!;
 	self.js.@bind(host, "bakeMeshTexture", &js_bake_mesh_texture, self)!;
 	self.js.@bind(host, "setMaterial", &js_set_material, self)!;
 	self.js.@bind(host, "disposeMaterial", &js_dispose_material, self)!;
@@ -655,6 +658,50 @@ fn void? js_set_replace_base_color(JsRuntime* self, uint index, bool on)
 }
 
 fn bool js_get_replace_base_color(JsRuntime* self, uint index) => self.pass.material_replace_base_color(index);
+
+<*
+ `material.cullDensity = d` — deterministic GPU compute instance density in `[0, 1]`.
+
+ @return? js::THREW
+*>
+fn void? js_set_cull_density(JsRuntime* self, uint index, double density)
+{
+	if (!math::is_finite(density) || density < 0.0 || density > 1.0)
+	{
+		return self.js.fail("material.cullDensity must be a finite number in [0, 1]")~;
+	}
+	if (catch self.pass.set_material_cull_density(index, (float)density))
+	{
+		return self.js.fail("that material is not in this context")~;
+	}
+}
+
+fn double js_get_cull_density(JsRuntime* self, uint index) => (double)self.pass.material_cull_density(index);
+
+<*
+ `material.setCullDensityTransform(anchored, px, py, pz, c, s, invScale)` — sets or clears
+ the tile-space anchor for deterministic sliding-map GPU density thinning.
+
+ @return? js::THREW
+*>
+fn void? js_set_cull_density_transform(
+	JsRuntime* self,
+	uint index,
+	bool anchored,
+	Vec3 pos,
+	Vec3 turn
+)
+{
+	if (anchored && (!math::is_finite(pos.x) || !math::is_finite(pos.y) || !math::is_finite(pos.z)
+		|| !math::is_finite(turn.x) || !math::is_finite(turn.y) || !math::is_finite(turn.z)))
+	{
+		return self.js.fail("setCullDensityTransform() wants finite numbers")~;
+	}
+	if (catch self.pass.set_material_cull_density_transform(index, anchored, { pos.x, pos.y, pos.z }, { turn.x, turn.y, turn.z }))
+	{
+		return self.js.fail("that material is not in this context")~;
+	}
+}
 
 <*
  `mesh.bakeTexture(options)` — bake a mesh's material into a live mipmapped GPU texture.
