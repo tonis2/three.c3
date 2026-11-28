@@ -18,16 +18,12 @@
  turntable. Setting the background alone is a picture nothing reflects, which is
  what a painted backdrop is.
 
- ## Drawn first, not last
+ ## Drawn after opaque, before transparent
 
- A sky at the far plane with depth writes off passes the depth test exactly where
- nothing else has been drawn, so drawing it *last* would visit fewer pixels — and
- would be wrong. A transparent surface writes no depth either, so a sky drawn
- after one would pass the test over it and paint the glass out of the frame. So it
- goes first, and the opaque geometry overdraws it.
-
- What that costs is one fullscreen texture sample per frame in the worst case,
- against a correctness bug that only appears in scenes with glass in them.
+ A sky at the far plane with depth writes off passes `LESS_OR_EQUAL` only where
+ nothing wrote depth. Drawing it after opaque buckets lets Early-Z skip every
+ covered pixel, while drawing it before any blended or no-depth-write bucket
+ keeps glass and debug lines compositing over it cleanly.
 
  ## One angle, two consumers
 
@@ -177,12 +173,22 @@ fn float[4] MeshPass.environment_params(&self)
 }
 
 <*
+ Whether this pass has a background sky to draw right now.
+*>
+fn bool MeshPass.has_sky_background(&self)
+{
+	if (!self.ready || self.sky_drawn == null || self.scene == null || self.see_through) return false;
+	SkyLook sky = self.scene.look.sky;
+	return sky.background != NO_TEXTURE && sky.background_intensity > 0
+		&& self.assets.texture_alive(sky.background);
+}
+
+<*
  Three vertices, if this scene has a background image.
 
- Recorded inside the scene's rendering and before every bucket — `MeshPass.record`
- opens with it. Nothing at all happens for a scene with no background, which is
- every scene until a script assigns one, so a frame that had no sky is the frame
- it always was.
+ Recorded inside the scene's rendering after opaque buckets and before the first
+ blended or no-depth-write bucket — `MeshPass.record_view` drives the placement.
+ Nothing happens for a scene with no background or under passthrough.
 
  The pipeline is acquired at `MeshPass.init` beside the line and blend variants
  and for the same reason: building it the first time somebody assigns a sky would
@@ -190,11 +196,8 @@ fn float[4] MeshPass.environment_params(&self)
 *>
 fn void MeshPass.record_sky(&self, vk::CommandBuffer cmd, Matrix4f[] view_projections)
 {
-	if (self.sky_drawn == null || self.scene == null || self.see_through) return;
-
+	if (!self.has_sky_background()) return;
 	SkyLook sky = self.scene.look.sky;
-	if (sky.background == NO_TEXTURE || sky.background_intensity <= 0) return;
-	if (!self.assets.texture_alive(sky.background)) return;
 
 	MeshPipeline* pipeline = self.sky_drawn;
 	vk::cmdBindPipeline(cmd, PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle);

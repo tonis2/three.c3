@@ -1942,17 +1942,15 @@ fn void MeshPass.record_view(&self, vk::CommandBuffer cmd, vk::Rect2D rect,
 	set_viewport_rect(cmd, rect, true);
 	if (use_prepass && self.cache_partial) vk::cmdSetScissor(cmd, 0, 1, (vk::Rect2D[]) { self.cache_rect });
 
-	// First, and the ordering is load-bearing — `render/sky.c3` has why a sky
-	// drawn last would paint over glass.
-	// 
-	// **Above the `prepared` guard, not below it.** `prepare` returns early for a
-	// scene with no buckets, and a scene with a background and nothing in it is an
-	// ordinary thing rather than a corner case — a level being framed, a sky an
-	// agent asked to look at. What this actually needs is `ready`: a pipeline, and
-	// the view-projection `prepare` writes before that early return.
-	if (self.ready) self.record_sky(cmd, skies);
-
-	if (!self.prepared) return;
+	// Drawn after opaque buckets (so Early-Z skips covered pixels) and before the
+	// first blended or no-depth-write bucket (so glass and lines composite over it).
+	// Still drawn when `!self.prepared` for an empty scene with a sky.
+	bool sky_pending = self.has_sky_background();
+	if (!self.prepared)
+	{
+		if (sky_pending) self.record_sky(cmd, skies);
+		return;
+	}
 
 	ulong instance_address = self.instance_address;
 	ulong draw_address     = self.draw_address;
@@ -1989,6 +1987,14 @@ fn void MeshPass.record_view(&self, vk::CommandBuffer cmd, vk::Rect2D rect,
 		bool rigid = !mesh.has_skin && mesh.morph_targets == 0;
 		bool preskinned = !rigid && i < self.posed_offsets.len() && self.posed_offsets[i] != NOT_PRESKINNED;
 		MeshPipeline* pipeline = self.draw_pipeline(bucket.material, rigid, preskinned);
+
+		if (sky_pending && (material.blend != BlendMode.NONE || !pipeline.state.depth_write))
+		{
+			self.record_sky(cmd, skies);
+			sky_pending = false;
+			bound = (vk::Pipeline)null;
+			state = {};
+		}
 
 		if (pipeline.handle != bound)
 		{
@@ -2035,6 +2041,7 @@ fn void MeshPass.record_view(&self, vk::CommandBuffer cmd, vk::Rect2D rect,
 		self.drawn_instances += bucket.visible;
 		self.drawn_triangles += (ulong)mesh.index_count / 3 * bucket.visible;
 	}
+	if (sky_pending) self.record_sky(cmd, skies);
 }
 
 <*

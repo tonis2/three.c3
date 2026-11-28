@@ -166,7 +166,7 @@ fn void the_ported_sky_module_is_generated() @test
 	test::@check(source.contains("#line 1 \"sky\""), "the ported code is numbered under its own name");
 	test::@check(source.contains("fn float2 equirect_uv(float3 direction)"), "the helper survived the port");
 	test::@check(source.contains("fn VertexOutput sky_vertex(VertexIn input)"), "and so did the vertex stage");
-	test::@check(source.contains("sky_map.Sample(equirect_uv(direction))"),
+	test::@check(source.contains("sky_map.SampleGrad(uv, dx, dy)"),
 		"a sampler is a method call, as the rest of the port will be");
 	test::@check(source.contains("atan2(direction.x, -direction.z)"),
 		"and `atan2` is the builtin rather than a rewritten quadrant case");
