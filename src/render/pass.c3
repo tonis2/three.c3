@@ -411,6 +411,8 @@ struct MeshPass
 	// The static light cache — `three.lights.bake()`. No image and no pipeline
 	// until a script asks for one; `render/lightmap.c3` is the whole of it.
 	Lightmap lightmap;
+	// Reusable buffers for GPU-direct `mesh.bakeTexture()` calls (`render/bake.c3`).
+	TextureBaker texture_baker;
 	<*
 	 Integrate area lights numerically instead of through the fit.
 
@@ -1634,7 +1636,9 @@ fn void MeshPass.build_draw_records(&self, uint slot)
 		// 
 		// Costs nothing on an opaque material: `Material.opacity` is 1 unless
 		// somebody set it, and the opaque pipeline discards the alpha regardless.
-		float[4] base_color = mesh.base_color;
+		float[4] base_color = material.replace_base_color
+			? (float[4]){ 1, 1, 1, mesh.base_color[3] }
+			: mesh.base_color;
 		base_color[3] *= material.opacity();
 
 		// Both halves or neither. A mesh carries influences and an asset carries the
@@ -1697,9 +1701,10 @@ fn void MeshPass.build_draw_records(&self, uint slot)
 					: 0) | (mesh.has_colors ? FLAG_HAS_COLORS
 						: 0) | (tangents ? FLAG_HAS_TANGENTS
 						: 0) | (mesh.uv_v_down ? FLAG_UV_V_DOWN
-						: 0) // What the file said that stream means: a mask the artist painted, so the
-						// built-in shader leaves it out of the albedo instead of tinting by it.
-						| (mesh.colors_are_mask ? FLAG_COLORS_ARE_MASK
+						: 0) // What the file said that stream means: a mask the artist painted, or a
+						// material replacing the mesh's base colour (e.g. a baked albedo texture),
+						// so the built-in shader leaves COLOR_0 out of the albedo.
+						| ((mesh.colors_are_mask || material.replace_base_color) ? FLAG_COLORS_ARE_MASK
 							: 0) | (skinned ? FLAG_HAS_SKIN
 							: 0) | (preskinned ? FLAG_PRESKINNED
 								: 0) // Which of the built-in material's three maps this bucket has. Off the
@@ -3991,6 +3996,27 @@ fn bool MeshPass.material_cast_shadow(&self, uint index)
 }
 
 <*
+ `material.replaceBaseColor` — ignore the mesh's own baseColorFactor and use white so
+ `material.map` supplies the full albedo (for example, a texture baked with `mesh.bakeTexture()`).
+
+ @param index : "Material handle"
+ @param on : "True to replace the mesh's base_color RGB with white"
+ @return? MATERIAL_UNKNOWN : "No such material, or a built-in one every node shares"
+*>
+fn void? MeshPass.set_material_replace_base_color(&self, uint index, bool on)
+{
+	Material* material = self.editable(index)!;
+	material.replace_base_color = on;
+}
+
+<* Whether `material` replaces the mesh's own base_color RGB with white. *>
+fn bool MeshPass.material_replace_base_color(&self, uint index)
+{
+	Material* material = self.material(index);
+	return material != null ? material.replace_base_color : false;
+}
+
+<*
  Clears `material.uvVariants` before appending rows via `add_material_uv_variant`.
 
  @return? MATERIAL_UNKNOWN : `No such material, or a built-in one every node shares.`
@@ -4420,6 +4446,7 @@ fn void MeshPass.free(&self, Gpu* gpu)
 	self.ambient_occlusion.free(gpu);
 	self.ltc.free(gpu);
 	self.lightmap.free(gpu);
+	self.texture_baker.free();
 	self.prepass.free(gpu);
 	self.posed_offsets.free();
 	self.soft_offsets.free();

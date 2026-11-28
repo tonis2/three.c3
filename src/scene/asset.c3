@@ -4879,12 +4879,11 @@ fn int Assets.share_texture(&self, ulong hash, uint width, uint height, TextureF
 	foreach (i, &existing : self.textures)
 	{
 		if (!existing.alive) continue;
-		// A computed image is never the same texture as an uploaded one, whatever
-		// its fields happen to say: a kernel can rewrite it at any time.
-		if (existing.texture.storage != FORMAT_UNDEFINED) continue;
+		// A computed or GPU-baked image is never deduplicated against uploads.
+		if (existing.texture.storage != FORMAT_UNDEFINED || existing.texture.hash == 0) continue;
 		Texture* t = &existing.texture;
 		if (t.hash == hash && t.width == width && t.height == height && t.format.equals(format)
-			&& t.levels == levels && t.nearest == nearest)
+			&& t.levels == levels && t.nearest == nearest && !t.clamp)
 		{
 			existing.refs++;
 			return (int)i;

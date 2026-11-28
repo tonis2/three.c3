@@ -47,6 +47,9 @@ fn void? JsRuntime.bind_shader_verbs(&self, js::Value host)
 	self.js.@bind(host, "getStochastic", &js_get_stochastic, self)!;
 	self.js.@bind(host, "setCastShadow", &js_set_cast_shadow, self)!;
 	self.js.@bind(host, "getCastShadow", &js_get_cast_shadow, self)!;
+	self.js.@bind(host, "setReplaceBaseColor", &js_set_replace_base_color, self)!;
+	self.js.@bind(host, "getReplaceBaseColor", &js_get_replace_base_color, self)!;
+	self.js.@bind(host, "bakeMeshTexture", &js_bake_mesh_texture, self)!;
 	self.js.@bind(host, "setMaterial", &js_set_material, self)!;
 	self.js.@bind(host, "disposeMaterial", &js_dispose_material, self)!;
 	self.js.@bind(host, "beginMaterialLayers", &js_begin_material_layers, self)!;
@@ -637,6 +640,82 @@ fn void? js_set_cast_shadow(JsRuntime* self, uint index, bool on)
 }
 
 fn bool js_get_cast_shadow(JsRuntime* self, uint index) => self.pass.material_cast_shadow(index);
+
+<*
+ `material.replaceBaseColor = true` — ignore the mesh's own baseColorFactor and use white.
+
+ @return? js::THREW
+*>
+fn void? js_set_replace_base_color(JsRuntime* self, uint index, bool on)
+{
+	if (catch self.pass.set_material_replace_base_color(index, on))
+	{
+		return self.js.fail("that material is not in this context")~;
+	}
+}
+
+fn bool js_get_replace_base_color(JsRuntime* self, uint index) => self.pass.material_replace_base_color(index);
+
+<*
+ `mesh.bakeTexture(options)` — bake a mesh's material into a live mipmapped GPU texture.
+
+ @return? js::THREW
+*>
+fn js::Value? js_bake_mesh_texture(
+	JsRuntime* self,
+	NodeRef ref,
+	int size,
+	int material_override,
+	bool mips,
+	bool clamp
+)
+{
+	self.require_gpu("mesh.bakeTexture")!;
+
+	if (size < (int)BAKE_SIZE_MIN || size > (int)BAKE_SIZE_MAX)
+	{
+		return self.js.fail("mesh.bakeTexture: size must be between %d and %d, got %d",
+			BAKE_SIZE_MIN, BAKE_SIZE_MAX, size)~;
+	}
+
+	ref.scene.update_world_matrices();
+	Node* node = ref.scene.node(ref.id);
+	if (node == null || node.asset == NO_ASSET)
+	{
+		return self.js.fail("mesh.bakeTexture: node has no geometry to bake")~;
+	}
+
+	uint material = material_override >= 0 ? (uint)material_override : node.material;
+	if (self.pass.material(material) == null)
+	{
+		return self.js.fail("mesh.bakeTexture: that material is not in this context")~;
+	}
+
+	BakeRequest request = {
+		.asset = node.asset,
+		.mesh = node.mesh,
+		.material = material,
+		.model = node.world,
+		.normal = node.normal,
+		.variant = node.variant,
+	};
+
+	int? index = self.pass.bake_texture(request, (uint)size, mips, clamp);
+	if (catch err = index)
+	{
+		switch (err)
+		{
+			case BAKE_UNSUPPORTED_MESH:
+				return self.js.fail("mesh.bakeTexture: geometry must have UVs and triangles")~;
+			case BAKE_PIPELINE_FAILED:
+				return self.js.fail("mesh.bakeTexture: could not compile bake pipeline for this material")~;
+			default:
+				return self.js.fail("mesh.bakeTexture failed: %s", err)~;
+		}
+	}
+
+	return self.texture_handle(index, self.pass.assets.texture_at(index));
+}
 
 <*
  `new three.MeshLambertMaterial({ map })` — the built-in shader, with an image.

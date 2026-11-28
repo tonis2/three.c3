@@ -161,6 +161,8 @@ struct Texture
 	// and sharing a slot between them would hand whichever caller came second the
 	// other one's filtering.
 	bool nearest;
+	// True when sampling clamps to edge instead of repeating (used by UV-baked textures).
+	bool clamp;
 	ulong hash;
 	// A storage image's format, or `FORMAT_UNDEFINED` for every texture that was
 	// uploaded rather than computed. Set only by `Gpu.create_storage_texture`
@@ -391,19 +393,44 @@ fn Texture? Gpu.create_texture(
 		};
 		vk::cmdCopyBufferToImage(cmd, stage.buffer, texture.image, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
-		// Each level downsampled from the one above, which is why this is a loop
-		// and not a fan-out: level N is not readable until level N-1 has been
-		// written *and* moved to `TRANSFER_SRC`, so the barrier inside the loop is
-		// a real dependency. Blitting every level from level 0 instead would need
-		// no barriers and would be worse — a single wide box filter per level
-		// rather than a chain, which is exactly the aliasing the chain removes.
-		int mip_width  = (int)width;
-		int mip_height = (int)height;
-		for (uint level = 1; level < levels; level++)
+		record_generate_mips(cmd, texture.image, width, height, levels);
+	}!;
+
+	self.finish_texture(&texture, format, nearest)!;
+	return texture;
+}
+
+<*
+ Downsamples mip levels `1..levels-1` from level 0 and transitions the full chain
+ to `SHADER_READ_ONLY_OPTIMAL`.
+
+ @param cmd : "Active command buffer"
+ @param image : "Target image whose mip 0 is already populated"
+ @param width : "Mip 0 width in texels"
+ @param height : "Mip 0 height in texels"
+ @param levels : "Total mip levels in `image`"
+ @param level0_is_src : "True if level 0 is already in TRANSFER_SRC_OPTIMAL (with 1..levels-1 in TRANSFER_DST_OPTIMAL)"
+ @require levels >= 1 : "At least one mip level"
+ @require !level0_is_src || levels > 1 : "level0_is_src requires multiple mip levels"
+*>
+fn void record_generate_mips(
+	vk::CommandBuffer cmd,
+	vk::Image image,
+	uint width,
+	uint height,
+	uint levels,
+	bool level0_is_src = false
+)
+{
+	int mip_width  = (int)width;
+	int mip_height = (int)height;
+	for (uint level = 1; level < levels; level++)
+	{
+		if (level > 1 || !level0_is_src)
 		{
 			vk::ImageMemoryBarrier2 to_source = {
 				...IMAGE_BARRIER,
-				.image = texture.image,
+				.image = image,
 				.srcStageMask = PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
 				.srcAccessMask = ACCESS_2_TRANSFER_WRITE_BIT,
 				.dstStageMask = PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
@@ -413,77 +440,62 @@ fn Texture? Gpu.create_texture(
 				.subresourceRange = { ...COLOR_LEVEL, .baseMipLevel = level - 1 },
 			};
 			vk::cmdPipelineBarrier2(cmd, &&vk::dependencyInfo().setImageMemoryBarriers({ to_source }));
-
-			// Floored at 1 rather than halved, because the short side reaches 1
-			// while the long one is still shrinking. A zero extent is not a small
-			// blit, it is an invalid one.
-			int next_width  = mip_width > 1 ? mip_width / 2 : 1;
-			int next_height = mip_height > 1 ? mip_height / 2 : 1;
-
-			vk::ImageBlit downsample = {
-				.srcSubresource = {
-					.aspectMask = IMAGE_ASPECT_COLOR_BIT,
-					.mipLevel = level - 1,
-					.baseArrayLayer = 0,
-					.layerCount = 1,
-				},
-				.srcOffsets = { { 0, 0, 0 }, { mip_width, mip_height, 1 } },
-				.dstSubresource = {
-					.aspectMask = IMAGE_ASPECT_COLOR_BIT,
-					.mipLevel = level,
-					.baseArrayLayer = 0,
-					.layerCount = 1,
-				},
-				.dstOffsets = { { 0, 0, 0 }, { next_width, next_height, 1 } },
-			};
-			vk::cmdBlitImage(
-				cmd,
-				texture.image,
-				IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				texture.image,
-				IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				1,
-				&downsample,
-				FILTER_LINEAR
-			);
-
-			mip_width = next_width;
-			mip_height = next_height;
 		}
 
-		// Two barriers, because the levels are in two different layouts by now:
-		// everything the loop read from is in `TRANSFER_SRC`, and the last level
-		// was only ever written to. Both are handed to one `cmdPipelineBarrier2` —
-		// a dependency covers a *set* of subresources, and splitting these into
-		// two calls would order the second against the first for no reason.
-		// 
-		// A one-level image takes the second entry alone.
-		vk::ImageMemoryBarrier2 read_levels = {
-			...IMAGE_BARRIER,
-			.image = texture.image,
-			.srcStageMask = PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-			.srcAccessMask = ACCESS_2_TRANSFER_READ_BIT,
-			.dstStageMask = PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-			.dstAccessMask = ACCESS_2_SHADER_READ_BIT,
-			.oldLayout = IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-			.newLayout = IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			.subresourceRange = { ...COLOR_LEVEL, .levelCount = levels - 1 },
-		};
-		vk::ImageMemoryBarrier2 last_level = {
-			...read_levels,
-			.srcAccessMask = ACCESS_2_TRANSFER_WRITE_BIT,
-			.oldLayout = IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			.subresourceRange = { ...COLOR_LEVEL, .baseMipLevel = levels - 1 },
-		};
-		// `last_level` first so a one-level image is the head of this array rather
-		// than a special case built somewhere else.
-		vk::ImageMemoryBarrier2[2] to_shader = { last_level, read_levels };
-		usz used                             = levels > 1 ? 2 : 1;
-		vk::cmdPipelineBarrier2(cmd, &&vk::dependencyInfo().setImageMemoryBarriers(to_shader[:used]));
-	}!;
+		int next_width  = mip_width > 1 ? mip_width / 2 : 1;
+		int next_height = mip_height > 1 ? mip_height / 2 : 1;
 
-	self.finish_texture(&texture, format, nearest)!;
-	return texture;
+		vk::ImageBlit downsample = {
+			.srcSubresource = {
+				.aspectMask = IMAGE_ASPECT_COLOR_BIT,
+				.mipLevel = level - 1,
+				.baseArrayLayer = 0,
+				.layerCount = 1,
+			},
+			.srcOffsets = { { 0, 0, 0 }, { mip_width, mip_height, 1 } },
+			.dstSubresource = {
+				.aspectMask = IMAGE_ASPECT_COLOR_BIT,
+				.mipLevel = level,
+				.baseArrayLayer = 0,
+				.layerCount = 1,
+			},
+			.dstOffsets = { { 0, 0, 0 }, { next_width, next_height, 1 } },
+		};
+		vk::cmdBlitImage(
+			cmd,
+			image,
+			IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			image,
+			IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			1,
+			&downsample,
+			FILTER_LINEAR
+		);
+
+		mip_width = next_width;
+		mip_height = next_height;
+	}
+
+	vk::ImageMemoryBarrier2 read_levels = {
+		...IMAGE_BARRIER,
+		.image = image,
+		.srcStageMask = PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+		.srcAccessMask = ACCESS_2_TRANSFER_READ_BIT,
+		.dstStageMask = PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+		.dstAccessMask = ACCESS_2_SHADER_READ_BIT,
+		.oldLayout = IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		.newLayout = IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		.subresourceRange = { ...COLOR_LEVEL, .levelCount = levels - 1 },
+	};
+	vk::ImageMemoryBarrier2 last_level = {
+		...read_levels,
+		.srcAccessMask = ACCESS_2_TRANSFER_WRITE_BIT,
+		.oldLayout = IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		.subresourceRange = { ...COLOR_LEVEL, .baseMipLevel = levels - 1 },
+	};
+	vk::ImageMemoryBarrier2[2] to_shader = { last_level, read_levels };
+	usz used                             = levels > 1 ? 2 : 1;
+	vk::cmdPipelineBarrier2(cmd, &&vk::dependencyInfo().setImageMemoryBarriers(to_shader[:used]));
 }
 
 <*
@@ -509,9 +521,10 @@ fn Texture? Gpu.create_texture(
  mipmap mode, because a nearest-filtered image that blends levels is neither one
  thing nor the other.
 *>
-fn void? Gpu.finish_texture(&self, Texture* texture, vk::Format format, bool nearest)
+fn void? Gpu.finish_texture(&self, Texture* texture, vk::Format format, bool nearest, bool clamp = false)
 {
 	uint levels = texture.levels;
+	texture.clamp = clamp;
 
 	texture.view = self.create_view_2d(texture.image, format, IMAGE_ASPECT_COLOR_BIT, levels)!;
 	defer catch
@@ -520,13 +533,14 @@ fn void? Gpu.finish_texture(&self, Texture* texture, vk::Format format, bool nea
 		texture.view = (vk::ImageView)null;
 	};
 
-	vk::Filter filter        = nearest ? FILTER_NEAREST : FILTER_LINEAR;
-	vk::SamplerMipmapMode mode = nearest ? SAMPLER_MIPMAP_MODE_NEAREST : SAMPLER_MIPMAP_MODE_LINEAR;
+	vk::Filter filter            = nearest ? FILTER_NEAREST : FILTER_LINEAR;
+	vk::SamplerMipmapMode mode   = nearest ? SAMPLER_MIPMAP_MODE_NEAREST : SAMPLER_MIPMAP_MODE_LINEAR;
+	vk::SamplerAddressMode addr  = clamp ? SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : SAMPLER_ADDRESS_MODE_REPEAT;
 
 	texture.sampler = vk::samplerCreateInfo().setMagFilter(filter).setMinFilter(filter)
-		.setAddressModeU(SAMPLER_ADDRESS_MODE_REPEAT)
-		.setAddressModeV(SAMPLER_ADDRESS_MODE_REPEAT)
-		.setAddressModeW(SAMPLER_ADDRESS_MODE_REPEAT)
+		.setAddressModeU(addr)
+		.setAddressModeV(addr)
+		.setAddressModeW(addr)
 		.setMipmapMode(mode)
 		.setMinLod(0.0)
 		.setMaxLod((float)levels)

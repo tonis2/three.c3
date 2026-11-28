@@ -487,7 +487,16 @@ export class Material {
 		H.setCastShadow(this._index(), v);
 	}
 
-	// `{ roughness, metalness, reflectance, alphaTest, castShadow }` off a
+	// Whether to ignore the mesh's own baseColorFactor and treat it as white, so `map` supplies
+	// the full albedo (for example, when applying a texture baked by `mesh.bakeTexture()`).
+	get replaceBaseColor() { return H.getReplaceBaseColor(this._index()); }
+
+	set replaceBaseColor(v) {
+		if (typeof v !== 'boolean') throw new TypeError('material.replaceBaseColor is true or false');
+		H.setReplaceBaseColor(this._index(), v);
+	}
+
+	// `{ roughness, metalness, reflectance, alphaTest, castShadow, replaceBaseColor }` off a
 	// constructor's options, for every constructor that takes options.
 	//
 	// After the handle exists rather than as part of it, exactly as `opacity`
@@ -499,6 +508,9 @@ export class Material {
 		if (options.reflectance !== undefined) material.reflectance = options.reflectance;
 		if (options.alphaTest !== undefined) material.alphaTest = options.alphaTest;
 		if (options.castShadow !== undefined) material.castShadow = options.castShadow;
+		if (options.replaceBaseColor !== undefined) {
+			material.replaceBaseColor = options.replaceBaseColor;
+		}
 		// The intensity first, so a description that states both lands on the pair
 		// it wrote whichever order the setters read the other half back in.
 		if (options.emissiveIntensity !== undefined) {

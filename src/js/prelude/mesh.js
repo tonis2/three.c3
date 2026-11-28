@@ -3,6 +3,7 @@
 import { readColor } from './math.js';
 import { Object3D, sceneOf } from './object3d.js';
 import { Material } from './material.js';
+import { SRGBColorSpace, Texture } from './texture.js';
 
 const H = globalThis.__three;
 
@@ -218,6 +219,43 @@ export class Mesh extends Object3D {
 		}
 		H.clearMeshLods(sid, ref._asset, ref.mesh);
 		return this;
+	}
+
+	// Bake this mesh's material (e.g. LayeredMaterial or ShaderMaterial) on the GPU straight into
+	// a live mipmapped Texture with no CPU readback. Pair with `{ replaceBaseColor: true }` on a
+	// MeshLambertMaterial or ShaderMaterial so the mesh's own baseColorFactor is not applied twice.
+	bakeTexture(options = {}) {
+		if (this._h === null) {
+			throw new Error('mesh.bakeTexture() requires the mesh to be added to a scene first');
+		}
+		if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+			throw new TypeError('mesh.bakeTexture(options) wants an options object like { size: 512 }');
+		}
+		for (const key of Object.keys(options)) {
+			if (key !== 'size' && key !== 'material' && key !== 'generateMipmaps' && key !== 'clamp') {
+				throw new TypeError(
+					`mesh.bakeTexture() has no option called '${key}' — it takes size, material, generateMipmaps and clamp`
+				);
+			}
+		}
+		const size = options.size ?? 512;
+		if (!Number.isInteger(size) || size < 16 || size > 4096) {
+			throw new RangeError(`mesh.bakeTexture(): size wants a whole number from 16 to 4096, got ${size}`);
+		}
+		const mat = options.material ?? null;
+		if (mat !== null && !(mat instanceof Material)) {
+			throw new TypeError('mesh.bakeTexture(): material wants a Material, or null for the mesh\'s own');
+		}
+		const mips = options.generateMipmaps ?? true;
+		if (typeof mips !== 'boolean') {
+			throw new TypeError(`mesh.bakeTexture(): generateMipmaps wants true or false, not ${typeof mips}`);
+		}
+		const clamp = options.clamp ?? true;
+		if (typeof clamp !== 'boolean') {
+			throw new TypeError(`mesh.bakeTexture(): clamp wants true or false, not ${typeof clamp}`);
+		}
+		const handle = H.bakeMeshTexture(this._h, size, mat === null ? -1 : mat._index(), mips, clamp);
+		return new Texture(handle, null, SRGBColorSpace);
 	}
 }
 

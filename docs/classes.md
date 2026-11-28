@@ -176,6 +176,7 @@ material is one draw call.
 - `clearCullVolume()` — remove any cull volume anchored on this node
 - `setLods(levels)` — register projected-size LOD levels for this mesh's geometry
 - `clearLods()` — remove LOD levels registered for this mesh's geometry
+- `bakeTexture({ size, material, generateMipmaps, clamp })` — bake this mesh's material on the GPU directly into a live `Texture` (default `512`, mipmapped, edge-clamped, zero CPU readback)
 - `toJSON()`
 
 ## MorphTargets
@@ -248,6 +249,7 @@ pipeline you can build draws triangles.
 - `uvVariants` — up to eight `[offsetU, offsetV, turns, flip]` rows, one uv transform per copy, picked by `mesh.variant`; `null` clears it
 - `stochastic` — sample this material's maps so a tiled surface stops having a period; for a texture with no structure in it
 - `castShadow` — true by default; false keeps this material out of the shadow maps (grass, wheat), and it still receives
+- `replaceBaseColor` — false by default; true ignores the mesh's own baseColorFactor and COLOR_0 tint so `map` supplies the full albedo (for textures baked by `mesh.bakeTexture()`)
 - `alive` — false once `dispose()` has been called on it
 
 ### Methods
@@ -514,6 +516,7 @@ sRGB — the default — and a linear one is refused.
 - `uvVariants` — up to eight `[offsetU, offsetV, turns, flip]` rows, one uv transform per copy, picked by `mesh.variant`; `null` clears it
 - `stochastic` — sample this material's maps so a tiled surface stops having a period; for a texture with no structure in it
 - `castShadow` — true by default; false keeps this material out of the shadow maps (grass, wheat), and it still receives
+- `replaceBaseColor` — false by default; true ignores the mesh's own baseColorFactor and COLOR_0 tint so `map` supplies the full albedo (for textures baked by `mesh.bakeTexture()`)
 - `alive` — false once `dispose()` has been called on it
 
 ### Methods
@@ -864,6 +867,7 @@ have been skipped; too small drops geometry you can see.
 - `stochastic` — scatters this material's own `map`; a body's declared textures go through
   `stochastic_sample(image, uv)` instead — see Material
 - `castShadow` — false keeps this material out of the shadow maps — see Material
+- `replaceBaseColor` — true ignores the mesh's own baseColorFactor and COLOR_0 tint — see Material
 - `alive` — false once `dispose()` has been called on it
 
 ### Methods
@@ -1054,7 +1058,7 @@ mesh.material = new three.LayeredMaterial({
   worst case, and is the number to compare between stacks — `three.stats()` cannot see a material
 - `uniforms, textures` — the ShaderMaterial proxies, under the generated names
 - `map, side, transparent, blending, opacity, roughness, metalness, reflectance, alphaTest, emissive,
-  emissiveIntensity, repeat, offset, uvVariants, stochastic, castShadow, alive` — as ShaderMaterial. The
+  emissiveIntensity, repeat, offset, uvVariants, stochastic, castShadow, replaceBaseColor, alive` — as ShaderMaterial. The
   material's own `emissive` is added on top of whatever the layers glow, so a stack imported with an
   emissive layer and a material given one of its own do both.
 
@@ -2536,7 +2540,7 @@ scene. Needs a GPU device.
 - `socket(bone)` — throws: a panel has no bones
 - `footIk(options)` — throws: a panel has no legs
 - `setCullVolume(options), clearCullVolume()` — inherited from Object3D
-- `setLods(levels), clearLods()` — inherited from Mesh
+- `setLods(levels), clearLods(), bakeTexture(options)` — inherited from Mesh
 - `toJSON()`
 
 ## Cooldown
@@ -2805,7 +2809,7 @@ the times it is inside a wall.
 - `socket(bone)` — throws: a helper has no bones
 - `footIk(options)` — throws: a helper has no legs
 - `setCullVolume(options), clearCullVolume()` — inherited from Object3D
-- `setLods(levels), clearLods()` — inherited from Mesh
+- `setLods(levels), clearLods(), bakeTexture(options)` — inherited from Mesh
 - `toJSON()`
 
 ## BoxHelper
@@ -2870,7 +2874,7 @@ moving it.
 - `socket(bone)` — throws: a helper has no bones
 - `footIk(options)` — throws: a helper has no legs
 - `setCullVolume(options), clearCullVolume()` — inherited from Object3D
-- `setLods(levels), clearLods()` — inherited from Mesh
+- `setLods(levels), clearLods(), bakeTexture(options)` — inherited from Mesh
 - `toJSON()`
 
 ## AxesHelper
@@ -2987,7 +2991,7 @@ live. Divisions are capped at 256.
 - `socket(bone)` — throws: a helper has no bones
 - `footIk(options)` — throws: a helper has no legs
 - `setCullVolume(options), clearCullVolume()` — inherited from Object3D
-- `setLods(levels), clearLods()` — inherited from Mesh
+- `setLods(levels), clearLods(), bakeTexture(options)` — inherited from Mesh
 - `toJSON()`
 
 ## WireframeHelper
@@ -3054,5 +3058,5 @@ Each shared edge is drawn once. A Group has no triangles of its own: traverse it
 - `socket(bone)` — throws: a helper has no bones
 - `footIk(options)` — throws: a helper has no legs
 - `setCullVolume(options), clearCullVolume()` — inherited from Object3D
-- `setLods(levels), clearLods()` — inherited from Mesh
+- `setLods(levels), clearLods(), bakeTexture(options)` — inherited from Mesh
 - `toJSON()`

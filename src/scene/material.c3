@@ -515,6 +515,8 @@ struct Material
 	// Stored as the refusal so the zero fill is "casts", which every material that
 	// predates it did.
 	bool cast_shadow_off;
+	// Ignore the mesh's own `base_color` RGB factor and use white instead (e.g. for baked textures).
+	bool replace_base_color;
 }
 
 <*

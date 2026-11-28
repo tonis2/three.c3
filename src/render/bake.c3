@@ -77,10 +77,18 @@ import vk;
 // There is no device, so there is nothing to run the body on. The one way a bake
 // can be refused before a single material is looked at — `scene.export` itself
 // needs no GPU, and this is the part of it that does.
-excuse BAKE_NEEDS_A_DEVICE;
+excuse BAKE_NEEDS_A_DEVICE, BAKE_UNSUPPORTED_MESH, BAKE_PIPELINE_FAILED;
 
 // The frame images a bake has none of, each bound to the white 1x1.
 const FrameBinding[*] BAKE_WHITE_BINDINGS = { SHADOW, POINT_SHADOW, SHADOW_ATLAS, LTC_LUT, LIGHTMAP, ENVIRONMENT };
+
+// Colour-only single-sample render target description shared by every `BAKE_STATE` pipeline.
+const Target BAKE_TARGET_DESC = {
+	.views = 1,
+	.samples = SAMPLE_COUNT_1_BIT,
+	.color_format = TARGET_COLOR_FORMAT,
+	.depth_format = FORMAT_UNDEFINED,
+};
 
 <*
  What `scene.export(path, { bake: true })` bakes at, in texels a side. Square,
@@ -256,9 +264,10 @@ fn MeshPipeline* MaterialBaker.pipeline_for(&self, uint index)
 			// compiling around it.
 			if (@ok(validate_material(material.fragment, material.declared_uniforms, material.declared_textures, material.vertex)))
 			{
+				Target bake_target = BAKE_TARGET_DESC;
 				MeshPipeline*? made = self.pass.pipelines.acquire(
 					self.gpu,
-					&self.target,
+					&bake_target,
 					BAKE_STATE,
 					ShaderPass.MESH_MATERIAL,
 					body: material.fragment,
@@ -277,6 +286,120 @@ fn MeshPipeline* MaterialBaker.pipeline_for(&self, uint index)
 }
 
 <*
+ Opens a colour-only dynamic render pass for UV-space baking with an unflipped viewport.
+*>
+fn void begin_bake_render(vk::CommandBuffer cmd, vk::Image image, vk::ImageView view, vk::Extent2D extent) @local
+{
+	vk::cmdPipelineBarrier2(cmd, &&vk::dependencyInfo().setImageMemoryBarriers({ color_attachment_barrier(image) }));
+
+	vk::RenderingAttachmentInfo color_attachment = vk::renderingAttachmentInfo()
+		.setImageView(view)
+		.setImageLayout(IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+		.setLoadOp(ATTACHMENT_LOAD_OP_CLEAR)
+		.setStoreOp(ATTACHMENT_STORE_OP_STORE)
+		.setClearValue({ .color = { .float32 = { 0, 0, 0, 0 } } });
+
+	vk::RenderingInfo rendering = vk::renderingInfo()
+		.setRenderArea({ .offset = { 0, 0 }, .extent = extent })
+		.setLayerCount(1)
+		.setColorAttachments({ color_attachment });
+
+	vk::cmdBeginRendering(cmd, &rendering);
+	// Unflipped: uv (0,0) maps to NDC (-1,-1), the top-left texel of the image.
+	set_full_viewport(cmd, extent, false);
+}
+
+<*
+ Binds pipeline, descriptors, push constants and draws one mesh copy into the active bake pass.
+*>
+fn void record_bake_draw(
+	vk::CommandBuffer cmd,
+	MeshPass* pass,
+	MeshPipeline* pipeline,
+	Material* material,
+	GpuMesh* mesh,
+	ulong frame_address,
+	ulong instance_address,
+	ulong draw_address,
+	ulong table_address
+) @local
+{
+	vk::cmdBindPipeline(cmd, PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle);
+	pass.assets.gpu.texture_table.bind(cmd, pipeline.layout);
+	vk::cmdSetCullMode(cmd, CULL_MODE_NONE);
+	vk::cmdSetDepthWriteEnable(cmd, vk::FALSE);
+	vk::cmdSetDepthCompareOp(cmd, COMPARE_OP_LESS_OR_EQUAL);
+
+	SampledBindings samplers;
+	vk::DescriptorImageInfo white = pass.assets.texture_at(NO_TEXTURE).descriptor();
+	foreach (binding : BAKE_WHITE_BINDINGS) samplers.add_if(pipeline, binding, white);
+	samplers.add_if(pipeline, FrameBinding.AMBIENT_OCCLUSION, pass.assets.white_layers_descriptor());
+	vk::DescriptorImageInfo unlit = pass.shadow_manager.atlas.compare_descriptor(false, false);
+	samplers.add_if(pipeline, FrameBinding.SHADOW_ATLAS_COMPARE, unlit);
+	samplers.add_if(pipeline, FrameBinding.SHADOW_ATLAS_STATIC_COMPARE, unlit);
+	samplers.push(cmd, pipeline);
+
+	MeshPush push = {
+		.frame = (FrameBlock*)frame_address,
+		.instances = (Instance*)instance_address,
+		.draw = (DrawRecord*)draw_address,
+	};
+	push_mesh_constants(cmd, pipeline, push, material, table_address);
+
+	vk::cmdBindIndexBuffer(cmd, mesh.indices.buffer, 0, mesh.index_type());
+	vk::cmdDrawIndexed(cmd, mesh.index_count, 1, 0, 0, 0);
+}
+
+<*
+ Builds the `DrawRecord` shared by export baking and GPU-direct texture baking.
+*>
+fn DrawRecord bake_draw_record(MeshPass* pass, GpuMesh* mesh, Material* material) @local
+{
+	float[4] base_color = material.replace_base_color
+		? (float[4]){ 1, 1, 1, 1 }
+		: (float[4]){ mesh.base_color[0], mesh.base_color[1], mesh.base_color[2], 1 };
+
+	uint flags = (mesh.has_normals ? FLAG_HAS_NORMALS : 0)
+		| FLAG_HAS_UVS
+		| (mesh.has_colors ? FLAG_HAS_COLORS : 0)
+		| (mesh.has_tangents ? FLAG_HAS_TANGENTS : 0)
+		| ((mesh.colors_are_mask || material.replace_base_color) ? FLAG_COLORS_ARE_MASK : 0)
+		| (mesh.uv_v_down ? FLAG_UV_V_DOWN : 0)
+		| (material.stochastic ? FLAG_STOCHASTIC : 0);
+
+	if (!material.scripted())
+	{
+		if (material.textures.at(MaterialBinding.NORMAL_MAP) != NO_TEXTURE) flags |= FLAG_HAS_NORMAL_MAP;
+		if (material.textures.at(MaterialBinding.METALNESS_ROUGHNESS_MAP) != NO_TEXTURE) flags |= FLAG_HAS_METALNESS_ROUGHNESS_MAP;
+		if (material.textures.at(MaterialBinding.OCCLUSION_MAP) != NO_TEXTURE) flags |= FLAG_HAS_OCCLUSION_MAP;
+		if (material.textures.at(MaterialBinding.EMISSIVE_MAP) != NO_TEXTURE) flags |= FLAG_HAS_EMISSIVE_MAP;
+	}
+
+	DrawRecord record = {
+		.positions = (Vec3*)mesh.positions.address,
+		.normals = (Vec3*)(mesh.has_normals ? mesh.normals.address : 0),
+		.uvs = (Vec2*)mesh.uvs.address,
+		.lightmap_uvs = (Vec2*)mesh.uvs.address,
+		.colors = (Vec4*)(mesh.has_colors ? mesh.colors.address : 0),
+		.tangents = (Vec4*)(mesh.has_tangents ? mesh.tangents.address : 0),
+		.joints = null,
+		.weights = null,
+		.palette = null,
+		.posed = null,
+		.base_color = base_color,
+		.flags = flags,
+		.skin_stride = 0,
+		.uv_transform = material.uv_transform_or_identity(),
+		.surface = material.surface(),
+		.emissive = material.emissive_value(),
+		.uv_variant_count = material.uv_variant_count,
+		.uv_variants = material.uv_variants,
+		.texture_index = texture_index_row(&pass.assets, material, mesh),
+	};
+	return record;
+}
+
+<*
  Draws one mesh into the target and copies it back out.
 
  Split from `bake` so the whole recording can be one `!`-propagating expression
@@ -290,56 +413,11 @@ fn void? MaterialBaker.record(&self, MeshPipeline* pipeline, Material* material,
 	self.gpu.handle.@single_time_command(queue: self.gpu.graphics ; vk::CommandBuffer cmd)
 	{
 		self.pass.shadow_manager.atlas.record_blank(cmd);
-		// Transparent, so a texel no triangle covers and a texel a body discarded are
-		// the same value — which is what `alphaMode: MASK` then cuts out.
-		self.target.begin_render(cmd, { 0, 0, 0, 0 });
-		// Unflipped, overriding what `begin_render` just set. Every pass that
-		// rasterises world geometry flips Y to put +Y up; uv (0,0) is the *top-left*
-		// texel of an image, so a bake that inherited the flip would come out
-		// mirrored and nothing about the picture would say which way round it was.
-		set_full_viewport(cmd, self.target.extent, false);
-
-		vk::cmdBindPipeline(cmd, PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle);
-		self.gpu.texture_table.bind(cmd, pipeline.layout);
-		// Both sides, whatever the material's own is. A triangle's winding in uv
-		// space has nothing to do with which way it faces in the world, so culling
-		// here would drop whichever half of a layout happened to be mirrored.
-		vk::cmdSetCullMode(cmd, CULL_MODE_NONE);
-		// `BAKE_STATE` has no depth at all; the state is dynamic on every pipeline
-		// `MeshPipeline.init` builds, so it is set rather than assumed.
-		vk::cmdSetDepthWriteEnable(cmd, vk::FALSE);
-		vk::cmdSetDepthCompareOp(cmd, COMPARE_OP_LESS_OR_EQUAL);
-
-		// The material's own images are slots of the device-wide array and are in
-		// this bake's own draw record — see `texture_index_row` above. What is left
-		// here is the frame's images, which a bake mostly does not have.
-		SampledBindings samplers;
-		// Asked rather than assumed, and the answer is normally *no*: under
-		// `MATERIAL_BAKE` nothing shades, so the linker drops the shadow maps, the
-		// LTC table, the lightmap, the sky and the occlusion image. The white 1x1 is
-		// for a compile that keeps one anyway — an unwritten descriptor is undefined
-		// even when no load reaches it.
-		vk::DescriptorImageInfo white = self.pass.assets.texture_at(NO_TEXTURE).descriptor();
-		foreach (binding : BAKE_WHITE_BINDINGS) samplers.add_if(pipeline, binding, white);
-		// Sampled as an array of layers, so its white is one too.
-		samplers.add_if(pipeline, FrameBinding.AMBIENT_OCCLUSION, self.pass.assets.white_layers_descriptor());
-		vk::DescriptorImageInfo unlit = self.pass.shadow_manager.atlas.compare_descriptor(false, false);
-		samplers.add_if(pipeline, FrameBinding.SHADOW_ATLAS_COMPARE, unlit);
-		samplers.add_if(pipeline, FrameBinding.SHADOW_ATLAS_STATIC_COMPARE, unlit);
-		samplers.push(cmd, pipeline);
-
-		MeshPush push = {
-			.frame = (FrameBlock*)self.frame.address,
-			.instances = (Instance*)self.instance.address,
-			.draw = (DrawRecord*)self.draw.address,
-		};
-		push_mesh_constants(cmd, pipeline, push, material, table_address);
-
-		vk::cmdBindIndexBuffer(cmd, mesh.indices.buffer, 0, mesh.index_type());
-		// One copy. A batch's thousand placements are one answer by construction —
-		// that is what `Exporter.bake_key` decided before this was called.
-		vk::cmdDrawIndexed(cmd, mesh.index_count, 1, 0, 0, 0);
-
+		begin_bake_render(cmd, self.target.color, self.target.color_view, self.target.extent);
+		record_bake_draw(
+			cmd, self.pass, pipeline, material, mesh,
+			self.frame.address, self.instance.address, self.draw.address, table_address
+		);
 		vk::cmdEndRendering(cmd);
 		self.target.close(cmd);
 		self.target.record_readback(cmd, &self.readback);
@@ -401,33 +479,7 @@ fn bool MaterialBaker.bake(&self, BakeRequest request, char[] out)
 	};
 	self.instance.upload(&instance, Instance::size);
 
-	// The mesh's own base colour goes in, so `s.albedo` is what the frame handed
-	// the body. Its alpha does not: see `Instance.color` above.
-	DrawRecord record = {
-		.positions = (Vec3*)mesh.positions.address,
-		.normals = (Vec3*)(mesh.has_normals ? mesh.normals.address : 0),
-		.uvs = (Vec2*)mesh.uvs.address,
-		.lightmap_uvs = (Vec2*)mesh.uvs.address,
-		.colors = (Vec4*)(mesh.has_colors ? mesh.colors.address
-			: 0), // A skinned mesh bakes in its bind pose, which is the pose its vertices are
-			// written to the file in. Posing it would bake a frame of an animation into
-			// a texture that the geometry beside it does not match.
-		.joints = null,
-		.weights = null,
-		.palette = null,
-		.posed = null,
-		.base_color = { mesh.base_color[0], mesh.base_color[1], mesh.base_color[2], 1 },
-		.flags = (mesh.has_normals ? FLAG_HAS_NORMALS : 0) | FLAG_HAS_UVS
-			| (mesh.has_colors ? FLAG_HAS_COLORS : 0)
-			| (mesh.colors_are_mask ? FLAG_COLORS_ARE_MASK : 0)
-			| (mesh.uv_v_down ? FLAG_UV_V_DOWN : 0),
-		.skin_stride = 0,
-		.uv_transform = material.uv_transform_or_identity(),
-		.surface = material.surface(),
-		// The same images the frame would sample, by slot — a bake that read the
-		// fallback would export a white surface.
-		.texture_index = texture_index_row(&self.pass.assets, material, mesh),
-	};
+	DrawRecord record = bake_draw_record(self.pass, mesh, material);
 	self.draw.upload(&record, DrawRecord::size);
 
 	ulong table_address = 0;
@@ -451,6 +503,231 @@ fn bool MaterialBaker.bake(&self, BakeRequest request, char[] out)
 	// reason `Texture.read_pixels` maps and copies with nothing in between.
 	mem::copy(out.ptr, self.readback.data(), self.bytes());
 	return true;
+}
+
+<*
+ Reusable dynamic buffers for GPU-direct `MeshPass.bake_texture()` calls.
+ Owned by `MeshPass`, lazily allocated on first bake, and freed in `MeshPass.free`.
+*>
+struct TextureBaker
+{
+	vk::Memory frame;
+	vk::Memory instance;
+	vk::Memory draw;
+	vk::Memory table;
+	sz table_capacity;
+	bool ready;
+}
+
+fn void? TextureBaker.ensure(&self, Gpu* gpu)
+{
+	if (self.ready) return;
+	defer catch self.free();
+	self.frame = gpu.create_dynamic(FrameBlock::size)!;
+	self.instance = gpu.create_dynamic(Instance::size)!;
+	self.draw = gpu.create_dynamic(DrawRecord::size)!;
+	self.ready = true;
+}
+
+fn void TextureBaker.free(&self)
+{
+	if (self.frame.buffer != null) self.frame.free();
+	if (self.instance.buffer != null) self.instance.free();
+	if (self.draw.buffer != null) self.draw.free();
+	if (self.table.buffer != null) self.table.free();
+	*self = { };
+}
+
+<*
+ Bakes one mesh's material directly into a live GPU `Texture` with zero CPU readback.
+
+ Rasterizes the mesh in UV space into mip 0 of a new `R8G8B8A8_SRGB` image, builds its
+ mipmap chain on the GPU in the same submission, and installs it into `Assets.textures`.
+
+ @param request : "Mesh, material and world transform to bake"
+ @param size : "Output resolution in texels a side (BAKE_SIZE_MIN..BAKE_SIZE_MAX)"
+ @param mips : "True to generate a full GPU mipmap chain"
+ @param clamp : "True to clamp sampling to edge (avoids UV seam wrap on baked chunks)"
+ @require size >= BAKE_SIZE_MIN && size <= BAKE_SIZE_MAX : "Bake size out of range"
+ @return "Installed texture slot index with 1 reference owned by the caller"
+ @return? BAKE_NEEDS_A_DEVICE, BAKE_UNSUPPORTED_MESH, BAKE_PIPELINE_FAILED
+*>
+fn int? MeshPass.bake_texture(&self, BakeRequest request, uint size, bool mips = true, bool clamp = true)
+{
+	Gpu* gpu = self.assets.gpu;
+	if (gpu == null) return BAKE_NEEDS_A_DEVICE~;
+
+	self.assets.ensure_uploaded(request.asset, request.mesh);
+	GpuMesh* mesh = self.assets.mesh(request.asset, request.mesh);
+	if (mesh == null || !mesh.uploaded || !mesh.has_uvs || mesh.index_count < 3) return BAKE_UNSUPPORTED_MESH~;
+
+	Material* material = self.material(request.material);
+	if (material == null) return BAKE_PIPELINE_FAILED~;
+
+	Target bake_target = BAKE_TARGET_DESC;
+	MeshPipeline* pipeline = null;
+	@pool()
+	{
+		if (material.scripted())
+		{
+			if (!@ok(validate_material(material.fragment, material.declared_uniforms, material.declared_textures, material.vertex)))
+			{
+				return BAKE_PIPELINE_FAILED~;
+			}
+			MeshPipeline*? made = self.pipelines.acquire(
+				gpu,
+				&bake_target,
+				BAKE_STATE,
+				ShaderPass.MESH_MATERIAL,
+				body: material.fragment,
+				uniforms: material.declared_uniforms,
+				textures: material.declared_textures,
+				vertex: material.vertex,
+				bake: true
+			);
+			if (try made) pipeline = made;
+		}
+		else
+		{
+			MeshPipeline*? made = self.pipelines.acquire(
+				gpu,
+				&bake_target,
+				BAKE_STATE,
+				ShaderPass.MESH,
+				bake: true
+			);
+			if (try made) pipeline = made;
+		}
+	};
+	if (pipeline == null) return BAKE_PIPELINE_FAILED~;
+	defer self.pipelines.release(gpu, pipeline);
+
+	self.texture_baker.ensure(gpu)!;
+	self.shadow_manager.atlas.ensure_compare(gpu)!;
+
+	Vec3 eye = self.camera.eye();
+	FrameBlock frame = {
+		.view_projection = self.frame_view_projection,
+		.lighting = { self.lighting.ambient, (float)self.lighting.count, 0, 0 },
+		.live_poses = null,
+		.light_view_projection = matrix::IDENTITY4{float},
+		.shadow = { 0, 0, 0, 0 },
+		.debug = { 0, 0, 0, 0 },
+		.camera = { eye.x, eye.y, eye.z, 0 },
+		.lights = null,
+	};
+	self.texture_baker.frame.upload(&frame, FrameBlock::size);
+
+	Instance instance = {
+		.model = request.model,
+		.normal = request.normal,
+		.color = { 1, 1, 1, 1 },
+		.variant = request.variant,
+		.pose = 0,
+	};
+	self.texture_baker.instance.upload(&instance, Instance::size);
+
+	DrawRecord record = bake_draw_record(self, mesh, material);
+	self.texture_baker.draw.upload(&record, DrawRecord::size);
+
+	ulong table_address = 0;
+	if (material.table.len > 0)
+	{
+		if (self.texture_baker.table_capacity < (sz)material.table.len)
+		{
+			vk::Memory grown = gpu.create_dynamic((sz)material.table.len)!;
+			if (self.texture_baker.table.buffer != null) self.texture_baker.table.free();
+			self.texture_baker.table = grown;
+			self.texture_baker.table_capacity = (sz)material.table.len;
+		}
+		mem::copy(self.texture_baker.table.data(), material.table.ptr, material.table.len);
+		table_address = self.texture_baker.table.address;
+	}
+
+	TextureFormat layout = rgba8(ColorSpace.SRGB);
+	vk::Format format    = layout.vk();
+	uint levels          = gpu.levels_for(size, size, layout, mips);
+
+	Texture texture = {
+		.width = size,
+		.height = size,
+		.levels = levels,
+		.format = layout,
+		.nearest = false,
+		.clamp = clamp,
+		.hash = 0,
+	};
+	texture.memory = gpu.create_device_image(
+		format, size, size,
+		IMAGE_USAGE_COLOR_ATTACHMENT_BIT | IMAGE_USAGE_TRANSFER_SRC_BIT
+			| IMAGE_USAGE_TRANSFER_DST_BIT | IMAGE_USAGE_SAMPLED_BIT,
+		levels
+	)!;
+	defer catch texture.memory.free();
+	texture.image = texture.memory.image;
+
+	vk::ImageView render_view = gpu.create_view_2d(texture.image, format, IMAGE_ASPECT_COLOR_BIT, 1)!;
+	defer render_view.free(gpu.handle);
+
+	gpu.handle.@single_time_command(queue: gpu.graphics ; vk::CommandBuffer cmd)
+	{
+		self.shadow_manager.atlas.record_blank(cmd);
+		begin_bake_render(cmd, texture.image, render_view, { size, size });
+		record_bake_draw(
+			cmd, self, pipeline, material, mesh,
+			self.texture_baker.frame.address,
+			self.texture_baker.instance.address,
+			self.texture_baker.draw.address,
+			table_address
+		);
+		vk::cmdEndRendering(cmd);
+
+		if (levels == 1)
+		{
+			vk::ImageMemoryBarrier2 to_shader = {
+				...IMAGE_BARRIER,
+				.image = texture.image,
+				.srcStageMask = PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+				.srcAccessMask = ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+				.dstStageMask = PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+				.dstAccessMask = ACCESS_2_SHADER_READ_BIT,
+				.oldLayout = IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+				.newLayout = IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			};
+			vk::cmdPipelineBarrier2(cmd, &&vk::dependencyInfo().setImageMemoryBarriers({ to_shader }));
+		}
+		else
+		{
+			vk::ImageMemoryBarrier2[2] prep = {
+				{
+					...IMAGE_BARRIER,
+					.image = texture.image,
+					.srcStageMask = PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+					.srcAccessMask = ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+					.dstStageMask = PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+					.dstAccessMask = ACCESS_2_TRANSFER_READ_BIT,
+					.oldLayout = IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+					.newLayout = IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				},
+				{
+					...IMAGE_BARRIER,
+					.image = texture.image,
+					.srcStageMask = PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+					.srcAccessMask = (vk::AccessFlags2)0,
+					.dstStageMask = PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+					.dstAccessMask = ACCESS_2_TRANSFER_WRITE_BIT,
+					.oldLayout = IMAGE_LAYOUT_UNDEFINED,
+					.newLayout = IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+					.subresourceRange = { ...COLOR_LEVEL, .baseMipLevel = 1, .levelCount = levels - 1 },
+				},
+			};
+			vk::cmdPipelineBarrier2(cmd, &&vk::dependencyInfo().setImageMemoryBarriers(prep[..]));
+			record_generate_mips(cmd, texture.image, size, size, levels, level0_is_src: true);
+		}
+	}!;
+
+	gpu.finish_texture(&texture, format, nearest: false, clamp: clamp)!;
+	return self.assets.install_texture(gpu, texture);
 }
 
 <*

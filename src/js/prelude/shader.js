@@ -274,6 +274,7 @@ export class ShaderMaterial extends Material {
 		this.vertex = vertex;
 		this.bounds = bounds;
 		if (options.opacity !== undefined) this.opacity = options.opacity;
+		if (options.map !== undefined) this.map = options.map;
 		// A body that never calls `specular(s)` or `standard(s)` is unaffected by
 		// these, which is why they are accepted rather than refused on a material
 		// whose shading is the agent's: they are three numbers on the surface, and

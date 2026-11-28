@@ -117,7 +117,7 @@ fn ShaderModule? compile_shader(
 		case ShaderPass.SKY:
 			return compile_shady_cached(sky_def(), SkyPush, compiled, specs);
 		case ShaderPass.MESH:
-			return compile_shady_cached(mesh_def(built_in: true), MeshPush, compiled, specs);
+			return compile_shady_cached(mesh_def(built_in: true, bake: bake), MeshPush, compiled, specs);
 		case ShaderPass.MESH_REFERENCE:
 			return compile_shady_cached(mesh_def(built_in: true, reference: true), MeshPush, compiled, specs);
 		case ShaderPass.LIGHTMAP:
