@@ -192,6 +192,11 @@ fn void mesh_vertex(VertexIn input, out VertexOutput output)
 		output.sv_position = push.frame[frame_view].view_projection * world;
 	}
 	output.world = world.xyz;
+	output.sun_shadow = float4(0.0, 0.0, 0.0, 1.0);
+	if (SURFACE_SUN_SHADOW && !MATERIAL_BAKE && !MATERIAL_LIGHTMAP_BAKE)
+	{
+		output.sun_shadow = push.frame[0].sun.view_projection * world;
+	}
 	output.normal = (instance.normal * float4(v.normal, 0.0)).xyz;
 	// By the model matrix and not the normal matrix: a tangent lies *in* the
 	// surface and follows it under any scale, where a normal is the thing that

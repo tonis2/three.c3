@@ -608,7 +608,7 @@ fn float3 base_albedo(Surface s, float2 uv)
 	if ((draw.flags & FLAG_HAS_UVS) != 0)
 	{
 		Map base_color_map = map_at(SLOT_BASE_COLOR);
-		albedo *= (draw.flags & FLAG_STOCHASTIC) != 0
+		albedo *= (SURFACE_STOCHASTIC && (draw.flags & FLAG_STOCHASTIC) != 0)
 			? stochastic_sample(base_color_map, uv).rgb
 			: base_color_map.Sample(uv).rgb;
 	}
@@ -680,8 +680,10 @@ fn float2 parallax_shift(Surface s, float2 duv_dx, float2 duv_dy, float depth)
 // camera, the world directions one unit of u and one unit of v run along, and
 // the world size of a pixel here. False where there is nothing to shift - a
 // bake, no depth, or a uv that does not move across the pixel.
-fn bool parallax_basis(
+fn bool parallax_basis_derivs(
 	Surface s,
+	float3 dp_dx,
+	float3 dp_dy,
 	float2 duv_dx,
 	float2 duv_dy,
 	float depth,
@@ -703,8 +705,6 @@ fn bool parallax_basis(
 	if (MATERIAL_BAKE || MATERIAL_LIGHTMAP_BAKE) return false;
 	if (depth == 0.0) return false;
 
-	float3 dp_dx = ddx(s.position);
-	float3 dp_dy = ddy(s.position);
 	pixel = max(max(length(dp_dx), length(dp_dy)), 1e-9);
 
 	float det = duv_dx.x * duv_dy.y - duv_dy.x * duv_dx.y;
@@ -714,6 +714,29 @@ fn bool parallax_basis(
 	du = (dp_dx * duv_dy.y - dp_dy * duv_dx.y) / det;
 	dv = (dp_dy * duv_dx.x - dp_dx * duv_dy.x) / det;
 	return dot(du, du) > 0.0 && dot(dv, dv) > 0.0;
+}
+
+fn bool parallax_basis(
+	Surface s,
+	float2 duv_dx,
+	float2 duv_dy,
+	float depth,
+	out float3 n,
+	out float3 view,
+	out float3 du,
+	out float3 dv,
+	out float pixel)
+{
+	if (MATERIAL_BAKE || MATERIAL_LIGHTMAP_BAKE)
+	{
+		n = normalize(s.normal);
+		view = normalize(push.frame[frame_view].camera.xyz - s.position);
+		du = float3(0.0);
+		dv = float3(0.0);
+		pixel = 1.0;
+		return false;
+	}
+	return parallax_basis_derivs(s, ddx(s.position), ddy(s.position), duv_dx, duv_dy, depth, n, view, du, dv, pixel);
 }
 
 // A world direction in the surface's own terms: xy how far along u and v it
@@ -745,18 +768,22 @@ fn float2 parallax_occlusion_uv(
 	float2 uv,
 	float2 duv_dx,
 	float2 duv_dy,
+	float3 dp_dx,
+	float3 dp_dy,
 	float depth,
 	uint max_steps,
-	out float hit)
+	out float hit,
+	out float3 du,
+	out float3 dv,
+	out bool has_basis)
 {
 	hit = 0.5;
 	depth *= s.scale;
 	float3 n;
 	float3 view;
-	float3 du;
-	float3 dv;
 	float pixel;
-	if (!parallax_basis(s, duv_dx, duv_dy, depth, n, view, du, dv, pixel)) return uv;
+	has_basis = parallax_basis_derivs(s, dp_dx, dp_dy, duv_dx, duv_dy, depth, n, view, du, dv, pixel);
+	if (!has_basis) return uv;
 
 	// The view in uv per metre of rise. Clamped rather than divided straight
 	// through: at the silhouette the true ray runs off to infinity, and the
@@ -766,12 +793,25 @@ fn float2 parallax_occlusion_uv(
 	float2 ray = t.xy / rise;
 
 	float3 along = view - n * dot(view, n);
-	float fade = saturate(0.5 * depth * length(along) / (rise * pixel) - 0.5);
+	float disp_px = 0.5 * depth * length(along) / (rise * pixel);
+	float fade = saturate(disp_px - 0.5);
 	if (fade <= 0.0) return uv;
+
+	// Below ~1.25 pixels of total parallax shift, a single height tap is
+	// sub-pixel identical to a multi-step march and skips 4-10 redundant taps.
+	if (disp_px <= 1.25)
+	{
+		float sampled = height.SampleGrad(uv, duv_dx, duv_dy).r;
+		hit = lerp(0.5, sampled, fade);
+		return uv + (sampled - 0.5) * fade * depth * ray;
+	}
 
 	const float MIN = 4.0;
 	float most = max((float)max_steps, MIN);
-	float steps = floor(lerp(most, MIN, saturate(t.z)) + 0.5);
+	// Cap march steps to 0.5-pixel resolution across the actual screen shift so
+	// tabletop/mid-distance relief keeps full occlusion detail without oversampling.
+	float angle_steps = floor(lerp(most, MIN, saturate(t.z)) + 0.5);
+	float steps = clamp(min(angle_steps, ceil(disp_px * 2.0)), 2.0, most);
 	float layer = 1.0 / steps;
 
 	// From the top of the relief, height 1, down to its floor, height 0.
@@ -810,6 +850,29 @@ fn float2 parallax_occlusion_uv(
 	return lerp(uv, found, fade);
 }
 
+fn float2 parallax_occlusion_uv(
+	Surface s,
+	Map height,
+	float2 uv,
+	float2 duv_dx,
+	float2 duv_dy,
+	float depth,
+	uint max_steps,
+	out float hit)
+{
+	float3 du;
+	float3 dv;
+	bool has_basis;
+	float3 dp_dx = float3(0.0);
+	float3 dp_dy = float3(0.0);
+	if (!MATERIAL_BAKE && !MATERIAL_LIGHTMAP_BAKE)
+	{
+		dp_dx = ddx(s.position);
+		dp_dy = ddy(s.position);
+	}
+	return parallax_occlusion_uv(s, height, uv, duv_dx, duv_dy, dp_dx, dp_dy, depth, max_steps, hit, du, dv, has_basis);
+}
+
 fn float2 parallax_occlusion_uv(Surface s, Map height, float2 uv, float depth, uint max_steps)
 {
 	float hit;
@@ -821,6 +884,36 @@ fn float2 parallax_occlusion_uv(Surface s, Map height, float2 uv, float depth, u
 // light, world space) that keeps the deepest the ray went under the map.
 // 1 is lit. Soft rather than hard, because a height map has no thickness and a
 // hard edge would be one the map does not hold.
+fn float parallax_self_shadow_basis(
+	float3 n,
+	float3 du,
+	float3 dv,
+	Map height,
+	float2 uv,
+	float2 duv_dx,
+	float2 duv_dy,
+	float scaled_depth,
+	float hit,
+	float3 toward)
+{
+	float3 t = parallax_tangent(normalize(toward), n, du, dv);
+	if (t.z <= 0.0 || hit >= 1.0) return 1.0;
+	float2 ray = t.xy / max(t.z, 0.1);
+
+	const float STEPS = 6.0;
+	float climb = (1.0 - hit) / STEPS;
+	float under = 0.0;
+	for (float i = 1.0; i <= STEPS; i += 1.0)
+	{
+		float level = hit + i * climb;
+		float2 at = uv + (level - hit) * scaled_depth * ray;
+		float sampled = height.SampleGrad(at, duv_dx, duv_dy).r;
+		// Nearer occluders darken more than far ones at the same overlap.
+		under = max(under, (sampled - level) * (1.0 - (i - 1.0) / STEPS));
+	}
+	return 1.0 - saturate(under * 8.0);
+}
+
 fn float parallax_self_shadow(
 	Surface s,
 	Map height,
@@ -838,23 +931,7 @@ fn float parallax_self_shadow(
 	float3 dv;
 	float pixel;
 	if (!parallax_basis(s, duv_dx, duv_dy, depth, n, view, du, dv, pixel)) return 1.0;
-
-	float3 t = parallax_tangent(normalize(toward), n, du, dv);
-	if (t.z <= 0.0 || hit >= 1.0) return 1.0;
-	float2 ray = t.xy / max(t.z, 0.1);
-
-	const float STEPS = 6.0;
-	float climb = (1.0 - hit) / STEPS;
-	float under = 0.0;
-	for (float i = 1.0; i <= STEPS; i += 1.0)
-	{
-		float level = hit + i * climb;
-		float2 at = uv + (level - hit) * depth * ray;
-		float sampled = height.SampleGrad(at, duv_dx, duv_dy).r;
-		// Nearer occluders darken more than far ones at the same overlap.
-		under = max(under, (sampled - level) * (1.0 - (i - 1.0) / STEPS));
-	}
-	return 1.0 - saturate(under * 8.0);
+	return parallax_self_shadow_basis(n, du, dv, height, uv, duv_dx, duv_dy, depth, hit, toward);
 }
 
 // The same shift, read in the mesh's own uv - `material.repeat` is all that
@@ -892,7 +969,8 @@ fn float2 parallax_uv(Surface s, float2 uv, float height, float depth)
 // two measured slower than not.
 fn float4 map_texel(Map image, float2 uv, float2 dx, float2 dy, bool scattered)
 {
-	if (scattered) return stochastic_sample(image, uv, dx, dy);
+	if (SURFACE_STOCHASTIC && scattered) return stochastic_sample(image, uv, dx, dy);
+	if (!SURFACE_RELIEF && !SURFACE_STOCHASTIC) return image.Sample(uv);
 	return image.SampleGrad(uv, dx, dy);
 }
 
@@ -966,20 +1044,32 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 	// along a cut-out's edge, when the alpha test is coverage.
 	float coverage = 1.0;
 
-	// The flat uv and its gradients, taken before any branch. With a height map
-	// every map below reads at the marched uv with *these* gradients: the
-	// marched uv's own jump at every step of the relief, and the mip with them.
+	// The flat uv and its gradients, taken before any branch when relief or
+	// stochastic sampling is compiled in. Without either, `map_texel` uses plain
+	// `Sample(uv)` and these derivatives compile away completely.
 	float2 flat_uv = s.uv;
-	float2 uv_dx = ddx(s.uv);
-	float2 uv_dy = ddy(s.uv);
+	float2 uv_dx = float2(0.0, 0.0);
+	float2 uv_dy = float2(0.0, 0.0);
+	if (SURFACE_RELIEF || SURFACE_STOCHASTIC)
+	{
+		uv_dx = ddx(s.uv);
+		uv_dy = ddy(s.uv);
+	}
 	// Not in either bake: a baked image is looked at from everywhere.
-	bool relief = MATERIAL_BUILT_IN && !MATERIAL_BAKE && !MATERIAL_LIGHTMAP_BAKE
+	bool relief = MATERIAL_BUILT_IN && SURFACE_RELIEF && !MATERIAL_BAKE && !MATERIAL_LIGHTMAP_BAKE
 		&& (draw.flags & FLAG_HAS_HEIGHT_MAP) != 0 && (draw.flags & FLAG_HAS_UVS) != 0;
 	float relief_height = 0.5;
-	if (MATERIAL_BUILT_IN && relief)
+	float3 pos_dx = float3(0.0);
+	float3 pos_dy = float3(0.0);
+	float3 relief_du = float3(0.0);
+	float3 relief_dv = float3(0.0);
+	bool relief_has_basis = false;
+	if (MATERIAL_BUILT_IN && SURFACE_RELIEF && relief)
 	{
+		pos_dx = ddx(s.position);
+		pos_dy = ddy(s.position);
 		Map height_map = map_at(SLOT_HEIGHT);
-		s.uv = parallax_occlusion_uv(s, height_map, flat_uv, uv_dx, uv_dy, draw.relief.x, (uint)draw.relief.y, relief_height);
+		s.uv = parallax_occlusion_uv(s, height_map, flat_uv, uv_dx, uv_dy, pos_dx, pos_dy, draw.relief.x, (uint)draw.relief.y, relief_height, relief_du, relief_dv, relief_has_basis);
 		s.mesh_uv += parallax_mesh_shift(s.uv - flat_uv);
 	}
 
@@ -992,7 +1082,7 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 		// albedo or none of them does. Uniform across the draw - a bit off the
 		// bucket's record - so the derivatives inside `stochastic_sample` are
 		// as well defined as the ones a plain `Sample` takes.
-		bool scattered = (draw.flags & FLAG_STOCHASTIC) != 0;
+		bool scattered = SURFACE_STOCHASTIC && (draw.flags & FLAG_STOCHASTIC) != 0;
 
 		// The material's base colour map, and the alpha test with it. **The
 		// alpha test is before the body**, not inside it: a cut-out is whether
@@ -1002,28 +1092,31 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 		// material's rather than this copy's - a per-copy fade has to fade
 		// rather than dissolve, or the cut-out shadow, which has no per-copy
 		// colour, would cut a different shape.
-		Map base_color_map = map_at(SLOT_BASE_COLOR);
-		float4 base = map_texel(base_color_map, s.uv, uv_dx, uv_dy, scattered);
-		// Compiled out for a material with no alpha test: a discard the shader
-		// merely contains costs early depth on every draw - `SKIP_ALPHA_TEST`.
-		// On a multisampled target the cut is coverage instead (alpha to
-		// coverage): the alpha sharpened to a ramp one pixel wide across the
-		// threshold, so the edge is smoothed like a triangle's and the leaf
-		// keeps its shape. A fragment that covers nothing is still discarded,
-		// so the body never shades it.
-		float cut = base.a * draw.base_color.a;
-		if (SURFACE_ALPHA_TEST && SURFACE_ALPHA_COVERAGE)
+		if (SURFACE_BASE_MAP)
 		{
-			coverage = saturate((cut - draw.surface.w) / max(fwidth(cut), 0.0001) + 0.5);
-			if (coverage <= 0.0) discard;
+			Map base_color_map = map_at(SLOT_BASE_COLOR);
+			float4 base = map_texel(base_color_map, s.uv, uv_dx, uv_dy, scattered);
+			// Compiled out for a material with no alpha test: a discard the shader
+			// merely contains costs early depth on every draw - `SKIP_ALPHA_TEST`.
+			// On a multisampled target the cut is coverage instead (alpha to
+			// coverage): the alpha sharpened to a ramp one pixel wide across the
+			// threshold, so the edge is smoothed like a triangle's and the leaf
+			// keeps its shape. A fragment that covers nothing is still discarded,
+			// so the body never shades it.
+			float cut = base.a * draw.base_color.a;
+			if (SURFACE_ALPHA_TEST && SURFACE_ALPHA_COVERAGE)
+			{
+				coverage = saturate((cut - draw.surface.w) / max(fwidth(cut), 0.0001) + 0.5);
+				if (coverage <= 0.0) discard;
+			}
+			else if (SURFACE_ALPHA_TEST && cut < draw.surface.w)
+			{
+				discard;
+			}
+			s.albedo *= base.rgb;
 		}
-		else if (SURFACE_ALPHA_TEST && cut < draw.surface.w)
-		{
-			discard;
-		}
-		s.albedo *= base.rgb;
 
-		if (MATERIAL_BUILT_IN)
+		if (MATERIAL_BUILT_IN && SURFACE_EXTRA_MAPS)
 		{
 			if ((draw.flags & FLAG_HAS_NORMAL_MAP) != 0)
 			{
@@ -1032,6 +1125,7 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 				// The frame from the flat uv: the marched one's derivatives would
 				// tear it at every step.
 				if (s.tangent.w != 0.0) s.normal = mapped_normal_tangent(geometric, s.tangent, texel);
+				else if (SURFACE_RELIEF && relief) s.normal = mapped_normal_frame_derivs(geometric, pos_dx, pos_dy, uv_dx, uv_dy, texel, (draw.flags & FLAG_UV_V_DOWN) != 0);
 				else s.normal = mapped_normal_frame(geometric, s.position, flat_uv, texel, (draw.flags & FLAG_UV_V_DOWN) != 0);
 			}
 
@@ -1086,10 +1180,11 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 	// which a point light's shadow asks about, rather than a shading normal a
 	// map may have tilted. All three use the *geometric* normal, the one before
 	// the normal map, exactly as `mesh.slang` does.
-	s.shadow = shadow_factor(s.position, geometric);
+	if (MATERIAL_BAKE || MATERIAL_LIGHTMAP_BAKE) s.shadow = shadow_factor(s.position, geometric);
+	else s.shadow = shadow_factor_clip(input.sun_shadow, geometric);
 	// The relief shading itself, toward the sun only: light zero is the one
 	// `s.shadow` is the visibility of.
-	if (MATERIAL_BUILT_IN && relief && draw.relief.z > 0.0 && push.frame[0].lighting.y > 0.0)
+	if (MATERIAL_BUILT_IN && SURFACE_RELIEF && relief && relief_has_basis && draw.relief.z > 0.0 && push.frame[0].lighting.y > 0.0)
 	{
 		Light sun = frame_sun(push.frame);
 		if (sun.meta.z == LIGHT_DIRECTIONAL)
@@ -1097,17 +1192,19 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 			float reach;
 			float3 toward = light_toward(sun.direction, s.position, reach);
 			// The frame the march stepped through, not the normal map's tilt.
-			float3 mapped = s.normal;
-			s.normal = geometric;
-			float lit = parallax_self_shadow(s, map_at(SLOT_HEIGHT), s.uv, uv_dx, uv_dy, draw.relief.x, relief_height, toward);
-			s.normal = mapped;
+			float lit = parallax_self_shadow_basis(
+				geometric, relief_du, relief_dv, map_at(SLOT_HEIGHT),
+				s.uv, uv_dx, uv_dy, draw.relief.x * s.scale, relief_height, toward
+			);
 			s.shadow *= lerp(1.0, lit, saturate(draw.relief.z));
 		}
 	}
 	s.receiver_normal = geometric;
 	if (MATERIAL_LIGHTMAP_BAKE || SURFACE_LIGHTMAPS || (LIGHTS_LOOP && LIGHTS_LOCAL_SHADOWS))
 	{
-		float3 face_normal = normalize(cross(ddx(s.position), ddy(s.position)));
+		float3 face_normal = SURFACE_RELIEF && relief
+			? normalize(cross(pos_dx, pos_dy))
+			: normalize(cross(ddx(s.position), ddy(s.position)));
 		s.receiver_normal = dot(face_normal, geometric) < 0.0 ? -face_normal : face_normal;
 	}
 	// The occlusion map folds into the crevice rather than into a field of its

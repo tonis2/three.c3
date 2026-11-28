@@ -1367,6 +1367,91 @@ fn void debug_view_toggles_skip_debug_view() @test
 		"enabling a debug view keeps debug_view live");
 }
 
+fn void built_in_materials_specialize_relief_stochastic_and_extra_maps() @test
+{
+	three::Renderer* renderer = device::borrow(W, H);
+	defer device::release();
+	scene(renderer);
+
+	uint mat = renderer.pass.create_texture_material(three::NO_TEXTURE)!!;
+	defer (void)renderer.pass.dispose_material(&renderer.gpu, mat);
+
+	renderer.pass.resolve_lit_pipelines(&renderer.gpu, &renderer.target)!!;
+	uint plain = drawn_skip(renderer, mat);
+	test::@check((plain & three::SKIP_RELIEF) != 0, "plain material skips relief");
+	test::@check((plain & three::SKIP_STOCHASTIC) != 0, "plain material skips stochastic");
+	test::@check((plain & three::SKIP_EXTRA_MAPS) != 0, "plain material skips extra maps");
+
+	renderer.pass.set_material_stochastic(mat, true)!!;
+	renderer.pass.resolve_lit_pipelines(&renderer.gpu, &renderer.target)!!;
+	test::@check((drawn_skip(renderer, mat) & three::SKIP_STOCHASTIC) == 0,
+		"stochastic material keeps stochastic sampling");
+
+	int white = three::NO_TEXTURE;
+	// Bind an uploaded 1x1 texture to NORMAL_MAP and HEIGHT_MAP slots to verify specialization.
+	char[4] px = { 128, 128, 255, 255 };
+	three::Texture uploaded = renderer.gpu.create_texture(px[..], 1, 1, three::ColorSpace.LINEAR, false)!!;
+	int tex = renderer.pass.assets.install_texture(&renderer.gpu, uploaded);
+	defer renderer.pass.assets.release_texture(&renderer.gpu, tex);
+
+	renderer.pass.set_material_slot(&renderer.gpu, mat, three::MaterialBinding.NORMAL_MAP, tex)!!;
+	renderer.pass.resolve_lit_pipelines(&renderer.gpu, &renderer.target)!!;
+	test::@check((drawn_skip(renderer, mat) & three::SKIP_EXTRA_MAPS) == 0,
+		"normal-mapped material keeps extra maps");
+	test::@check((drawn_skip(renderer, mat) & three::SKIP_RELIEF) != 0,
+		"normal-only material still skips relief");
+
+	renderer.pass.set_material_slot(&renderer.gpu, mat, three::MaterialBinding.HEIGHT_MAP, tex)!!;
+	renderer.pass.resolve_lit_pipelines(&renderer.gpu, &renderer.target)!!;
+	test::@check((drawn_skip(renderer, mat) & three::SKIP_RELIEF) == 0,
+		"height-mapped material keeps relief");
+	(void)white;
+}
+
+fn void only_materials_with_a_base_map_or_alpha_test_keep_base_map() @test
+{
+	three::Renderer* renderer = device::borrow(W, H);
+	defer device::release();
+	scene(renderer);
+	renderer.capture()!!.free();
+
+	uint mat = renderer.pass.create_texture_material(three::NO_TEXTURE)!!;
+	defer (void)renderer.pass.dispose_material(&renderer.gpu, mat);
+
+	renderer.pass.resolve_lit_pipelines(&renderer.gpu, &renderer.target)!!;
+	test::@check((drawn_skip(renderer, mat) & three::SKIP_BASE_MAP) != 0,
+		"untextured material skips base color map");
+	test::@check((drawn_skip(renderer, three::DEFAULT_MATERIAL) & three::SKIP_BASE_MAP) != 0,
+		"default material skips base color map when no mesh carries a texture");
+
+	char[4] px = { 255, 128, 64, 255 };
+	three::Texture uploaded = renderer.gpu.create_texture(px[..], 1, 1, three::ColorSpace.SRGB, false)!!;
+	int tex = renderer.pass.assets.install_texture(&renderer.gpu, uploaded);
+	defer renderer.pass.assets.release_texture(&renderer.gpu, tex);
+
+	renderer.pass.set_material_map(&renderer.gpu, mat, tex)!!;
+	renderer.pass.resolve_lit_pipelines(&renderer.gpu, &renderer.target)!!;
+	test::@check((drawn_skip(renderer, mat) & three::SKIP_BASE_MAP) == 0,
+		"material with map keeps base color map");
+
+	renderer.pass.set_material_map(&renderer.gpu, mat, three::NO_TEXTURE)!!;
+	renderer.pass.material(mat).alpha_test = 0.5f;
+	renderer.pass.resolve_lit_pipelines(&renderer.gpu, &renderer.target)!!;
+	test::@check((drawn_skip(renderer, mat) & three::SKIP_BASE_MAP) == 0,
+		"material with alpha test keeps base color map");
+
+	// Attach a mesh texture to the scene's existing plane mesh on DEFAULT_MATERIAL.
+	three::AssetId plane = renderer.pass.assets.primitive(&renderer.gpu, three::plane_shape(2, 2))!!;
+	three::GpuMesh* mesh = renderer.pass.assets.mesh(plane, 0);
+	int was_mesh_tex = mesh.texture;
+	mesh.texture = tex;
+	defer mesh.texture = was_mesh_tex;
+	renderer.pass.scene.add_mesh(plane, 0);
+	renderer.capture()!!.free();
+	test::@check((drawn_skip(renderer, three::DEFAULT_MATERIAL) & three::SKIP_BASE_MAP) == 0,
+		"default material keeps base color map when a textured mesh draws with it");
+}
+
 fn void meshes_use_16_bit_indices_up_to_65535_vertices() @test
 {
 	three::Renderer* renderer = device::borrow(W, H);

@@ -2660,48 +2660,78 @@ fn void? MeshPass.resolve_lit_pipelines(&self, Gpu* gpu, Target* target)
 		return;
 	}
 	while (self.lit_pipelines.len() < self.materials.len()) self.lit_pipelines.push({ });
-	foreach (i, &material : self.materials)
+	@pool()
 	{
-		LitPipeline* entry = &self.lit_pipelines[i];
-		if (!material.alive || material.pipeline == null)
+		bool[] mesh_base_map = alloc::new_array(tmem, bool, self.materials.len());
+		if (self.scene != null)
 		{
-			*entry = { };
-			continue;
+			foreach (bucket : self.scene.buckets)
+			{
+				if (bucket.material >= self.materials.len() || mesh_base_map[bucket.material]) continue;
+				GpuMesh* mesh = self.assets.mesh(bucket.asset, bucket.mesh);
+				if (mesh != null && mesh.texture != NO_TEXTURE) mesh_base_map[bucket.material] = true;
+			}
 		}
-		if (entry.base != material.pipeline)
+		foreach (i, &material : self.materials)
 		{
-			entry.custom_specular = fragment_overrides_specular(material.fragment);
+			LitPipeline* entry = &self.lit_pipelines[i];
+			if (!material.alive || material.pipeline == null)
+			{
+				*entry = { };
+				continue;
+			}
+			if (entry.base != material.pipeline)
+			{
+				entry.custom_specular = fragment_overrides_specular(material.fragment);
+			}
+			bool built_in = self.shades_built_in(material);
+			bool has_mr = built_in
+				&& material.textures.at(MaterialBinding.METALNESS_ROUGHNESS_MAP) != NO_TEXTURE;
+			bool has_relief = built_in
+				&& material.textures.at(MaterialBinding.HEIGHT_MAP) != NO_TEXTURE
+				&& material.height_scale() > 0.0f;
+			bool has_extra_maps = built_in && (
+				has_mr
+				|| material.textures.at(MaterialBinding.NORMAL_MAP) != NO_TEXTURE
+				|| material.textures.at(MaterialBinding.OCCLUSION_MAP) != NO_TEXTURE
+				|| material.textures.at(MaterialBinding.EMISSIVE_MAP) != NO_TEXTURE
+			);
+			bool has_base_map = material.texture != NO_TEXTURE
+				|| mesh_base_map[i]
+				|| material.alpha_test > 0.0f;
+			float roughness = 1.0f - material.one_minus_roughness;
+			bool skip_specular = !entry.custom_specular && !has_mr && material.metalness <= 0.0f
+				&& (material.reflectance <= 0.0f || roughness >= 0.88f);
+			// The frame's features, plus per-material alpha test, specular and map bits.
+			uint skip = variants
+				? self.skip_features
+					| (material.alpha_test > 0.0f ? 0 : SKIP_ALPHA_TEST)
+					| (skip_specular ? SKIP_SPECULAR : 0)
+					| (has_relief ? 0 : SKIP_RELIEF)
+					| (material.stochastic ? 0 : SKIP_STOCHASTIC)
+					| (has_extra_maps ? 0 : SKIP_EXTRA_MAPS)
+					| (has_base_map ? 0 : SKIP_BASE_MAP)
+				: 0;
+			bool coverage = self.cuts_as_coverage(material);
+			if (entry.base == material.pipeline && entry.skip == skip && entry.tone == self.scene_tone
+				&& entry.coverage == coverage && entry.variants == variants && entry.lit != null)
+			{
+				continue;
+			}
+			MeshPipeline* lit = self.pipelines.variant(gpu, target, material.pipeline, skip, self.scene_tone, coverage)!;
+			MeshPipeline* rigid = variants
+				? self.pipelines.variant(gpu, target, material.pipeline, skip | SKIP_POSE, self.scene_tone, coverage)!
+				: lit;
+			entry.base = material.pipeline;
+			entry.lit = lit;
+			entry.rigid = rigid;
+			entry.preskinned = null;
+			entry.skip = skip;
+			entry.tone = self.scene_tone;
+			entry.coverage = coverage;
+			entry.variants = variants;
 		}
-		bool has_mr = self.shades_built_in(material)
-			&& material.textures.at(MaterialBinding.METALNESS_ROUGHNESS_MAP) != NO_TEXTURE;
-		float roughness = 1.0f - material.one_minus_roughness;
-		bool skip_specular = !entry.custom_specular && !has_mr && material.metalness <= 0.0f
-			&& (material.reflectance <= 0.0f || roughness >= 0.88f);
-		// The frame's features, plus per-material alpha test and specular bits.
-		uint skip = variants
-			? self.skip_features
-				| (material.alpha_test > 0.0f ? 0 : SKIP_ALPHA_TEST)
-				| (skip_specular ? SKIP_SPECULAR : 0)
-			: 0;
-		bool coverage = self.cuts_as_coverage(material);
-		if (entry.base == material.pipeline && entry.skip == skip && entry.tone == self.scene_tone
-			&& entry.coverage == coverage && entry.variants == variants && entry.lit != null)
-		{
-			continue;
-		}
-		MeshPipeline* lit = self.pipelines.variant(gpu, target, material.pipeline, skip, self.scene_tone, coverage)!;
-		MeshPipeline* rigid = variants
-			? self.pipelines.variant(gpu, target, material.pipeline, skip | SKIP_POSE, self.scene_tone, coverage)!
-			: lit;
-		entry.base = material.pipeline;
-		entry.lit = lit;
-		entry.rigid = rigid;
-		entry.preskinned = null;
-		entry.skip = skip;
-		entry.tone = self.scene_tone;
-		entry.coverage = coverage;
-		entry.variants = variants;
-	}
+	};
 }
 
 <*

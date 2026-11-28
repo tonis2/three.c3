@@ -618,9 +618,8 @@ struct DrawRecord
 	 material's map or the mesh's, and 5..16 are whatever the body declared.
 
 	 A `uint` each rather than u16 pairs. The row is per *bucket* — 788 of them in
-	 the Evil Forest against 3406 instances — so this is 76 KB a frame, and the
-	 shader that will read it is doing `NonUniformResourceIndex` on the value
-	 anyway; a shift and a mask in front of that buys nothing and caps the array.
+	 the Evil Forest against 3406 instances — so this is 76 KB a frame, and a
+	 direct `uint` load avoids a shift and mask per texture fetch.
 
 	 Every entry a material did not fill is the white fallback's own slot, so a
 	 shader never tests for "no texture". Nothing samples through this yet.
@@ -1094,12 +1093,17 @@ const uint SKIP_DEBUG_VIEW         = 16384;
 // Per-bucket vertex skinning: off for compute-skinned draws (`FLAG_PRESKINNED`),
 // dropping dual-quaternion blend and morph VGPRs while keeping the `draw.posed` read.
 const uint SKIP_VERTEX_SKIN        = 32768;
+// Per-material built-in fragment map paths: compiled out when the material does not use them.
+const uint SKIP_RELIEF             = 65536;
+const uint SKIP_STOCHASTIC         = 131072;
+const uint SKIP_EXTRA_MAPS         = 262144;
+const uint SKIP_BASE_MAP           = 524288;
 // The shaders' `LIGHTS_*`, `SURFACE_*`, `SHADOW_*`, `POSE_VERTICES`, and `VERTEX_SKIN`
 // constants are `@spec(100)` onwards, in the order of the bits above.
 const uint FEATURE_SPEC_ID         = 100;
 const uint POSE_VERTICES_SPEC_ID   = FEATURE_SPEC_ID + 12;
 const uint VERTEX_SKIN_SPEC_ID     = FEATURE_SPEC_ID + 15;
-const uint SHADER_FEATURES         = 16;
+const uint SHADER_FEATURES         = 20;
 
 <*
  What everything drew with before there was a choice: solid triangles, back faces
@@ -2505,7 +2509,7 @@ fn PushFieldLayout[] copy_contract(PushFieldLayout[] contract) @local
  @param [&in] base : "A pipeline `acquire` handed out"
  @param tone : "What the variant writes"
  @param coverage : "The alpha test as sample coverage: `PipelineState.coverage`"
- @require (skip_features & ~(SKIP_ALL_FEATURES | SKIP_ALPHA_TEST | SKIP_RECEIVER_PLANE | SKIP_POSE | SKIP_SPECULAR | SKIP_VERTEX_SKIN)) == 0 : "Unknown feature bits"
+ @require (skip_features & ~(SKIP_ALL_FEATURES | SKIP_ALPHA_TEST | SKIP_RECEIVER_PLANE | SKIP_POSE | SKIP_SPECULAR | SKIP_VERTEX_SKIN | SKIP_RELIEF | SKIP_STOCHASTIC | SKIP_EXTRA_MAPS | SKIP_BASE_MAP)) == 0 : "Unknown feature bits"
 
  @return "`base` itself when it already leaves out exactly those features, writes that tone and cuts that way"
 *>

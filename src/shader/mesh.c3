@@ -40,6 +40,7 @@ const String MESH_VERTEX_OUTPUT_FLAT = `struct VertexOutput
 	float4 vertex_color;
 	float3 lightmap;
 	float4 origin @flat;
+	float4 sun_shadow;
 	float4 sv_position @position @invariant;
 	uint variant;
 }
@@ -55,6 +56,7 @@ const String MESH_VERTEX_OUTPUT_INTERPOLATED = `struct VertexOutput
 	float4 vertex_color;
 	float3 lightmap;
 	float4 origin @flat;
+	float4 sun_shadow;
 	float4 sv_position @position @invariant;
 	uint variant;
 }

@@ -2,9 +2,9 @@
  The texture array the draw path binds, as the module that runs declares it.
 
  Every image a material wears is a slot of one device-wide array at set 1, and
- the module reads it through `map_at` with `NonUniformResourceIndex`. These are
+ the module reads it through `map_at` using uniform draw-record indices. These are
  the facts `MeshPipeline.build_layouts` acts on: one set-1 binding of combined
- image samplers, and the SPIR-V capabilities a non-uniform index needs.
+ image samplers, and `RuntimeDescriptorArray` for the unsized array.
 
 	`c3c test --trust=full --test-filter bindless`
 *>
@@ -42,10 +42,9 @@ fn void the_draw_module_declares_the_texture_array() @test
 }
 
 <*
- The module asks for the SPIR-V capabilities the descriptor array needs.
-
- `RuntimeDescriptorArray` for the unsized array, `ShaderNonUniform` and
- `SampledImageArrayNonUniformIndexing` for the index, all core at SPIR-V 1.5.
+ The module asks for `RuntimeDescriptorArray` for the unsized texture array,
+ and does not emit unnecessary `ShaderNonUniform` waterfall indexing since
+ every bucket's `DrawRecord.texture_index` is uniform across a draw.
 *>
 fn void the_module_declares_the_descriptor_indexing_capabilities() @test
 {
@@ -60,12 +59,8 @@ fn void the_module_declares_the_descriptor_indexing_capabilities() @test
 
 	test::@check(spirv_declares_capability(mod.spirv, CAPABILITY_RUNTIME_DESCRIPTOR_ARRAY),
 		"the module does not declare RuntimeDescriptorArray");
-	test::@check(spirv_declares_capability(mod.spirv, CAPABILITY_SHADER_NON_UNIFORM),
-		"the module does not declare ShaderNonUniform");
-	// `SampledImageArrayNonUniformIndexing` is not declared: it is one of the
-	// capabilities a higher SPIR-V version makes core, and the module validates
-	// for Vulkan 1.3 without it — which is what `shader_adapter_test.c3` checks
-	// with `spirv-val`.
+	test::@check(!spirv_declares_capability(mod.spirv, CAPABILITY_SHADER_NON_UNIFORM),
+		"the draw module unexpectedly declared ShaderNonUniform for uniform draw-record slots");
 }
 
 // The three SPIR-V capability numbers this needs, from the core grammar.

@@ -56,6 +56,12 @@ const bool SURFACE_SPECULAR         @spec(113) = true;
 // Off when `three.debug.view` is off (`SKIP_DEBUG_VIEW`), compiling out the
 // debug view branches and raw shadow atlas read.
 const bool SURFACE_DEBUG_VIEW       @spec(114) = true;
+// Per-material built-in map features: compiled out when unused so mobile GPUs
+// do not reserve registers for POM loops, stochastic sampling, or tangent frames.
+const bool SURFACE_RELIEF           @spec(116) = true;
+const bool SURFACE_STOCHASTIC       @spec(117) = true;
+const bool SURFACE_EXTRA_MAPS       @spec(118) = true;
+const bool SURFACE_BASE_MAP         @spec(119) = true;
 
 // `Light.meta.w` bit 18: a receiver with a lightmap already has this light's
 // direct diffuse in its tile. `shade_lights` skips the diffuse half for those
@@ -143,26 +149,21 @@ fn float shadow_compare(bool cached, float2 uv, float reference)
 	return shadow_atlas_compare.SampleCmpLevelZero(uv, reference);
 }
 
-// How much of one view's shadow reaches this point: 1 fully lit, 0 fully
-// shadowed. Four texel centres, each compared at the receiver plane's own depth
-// there and blended by where the fragment sits between them.
-fn float shadow_view_lookup(ShadowGpuView view, float3 position, float3 normal, bool cached)
+// How much of one view's shadow reaches this point from a pre-projected clip
+// coordinate: 1 fully lit, 0 fully shadowed. Four texel centres, each compared
+// at the receiver plane's own depth there and blended by where the fragment
+// sits between them.
+fn float shadow_view_lookup_clip(ShadowGpuView view, float4 clip, float3 normal, bool cached)
 {
 	if (view.params.w <= 0.0) return 1.0;
-
-	// The projection's four columns, read rather than multiplied: a column is
-	// what `view_projection[i]` means here, and Slang's `vp[i][j]` was a *row*
-	// - the two spellings index opposite things, which a verbatim port would
-	// transpose in silence.
-	float4x4 vp = view.view_projection;
-	float4 cx = vp[0];
-	float4 cy = vp[1];
-	float4 cz = vp[2];
-	float4 clip = cx * position.x + cy * position.y + cz * position.z + vp[3];
 	if (clip.w <= 0.0) return 1.0;
 
 	if (view.params.z != 0.0)
 	{
+		float4x4 vp = view.view_projection;
+		float4 cx = vp[0];
+		float4 cy = vp[1];
+		float4 cz = vp[2];
 		float distance = view.params.z;
 		if (distance < 0.0)
 		{
@@ -243,6 +244,19 @@ fn float shadow_view_lookup(ShadowGpuView view, float3 position, float3 normal, 
 	return lerp(1.0, lit, view.params.w);
 }
 
+fn float shadow_view_lookup(ShadowGpuView view, float3 position, float3 normal, bool cached)
+{
+	if (view.params.w <= 0.0) return 1.0;
+
+	// The projection's four columns, read rather than multiplied: a column is
+	// what `view_projection[i]` means here, and Slang's `vp[i][j]` was a *row*
+	// - the two spellings index opposite things, which a verbatim port would
+	// transpose in silence.
+	float4x4 vp = view.view_projection;
+	float4 clip = vp[0] * position.x + vp[1] * position.y + vp[2] * position.z + vp[3];
+	return shadow_view_lookup_clip(view, clip, normal, cached);
+}
+
 // The same for the view a light names by index, 0xffffffff for none.
 fn float shadow_view_factor_filtered_from(uint index, float3 position, float3 normal, bool cached)
 {
@@ -285,6 +299,13 @@ fn float shadow_factor(float3 position, float3 normal)
 {
 	if (!SURFACE_SUN_SHADOW) return 1.0;
 	return shadow_view_lookup(frame_sun_shadow(), position, normal, false);
+}
+
+// The sun's shadow from a clip-space position projected in the vertex stage.
+fn float shadow_factor_clip(float4 sun_clip, float3 normal)
+{
+	if (!SURFACE_SUN_SHADOW) return 1.0;
+	return shadow_view_lookup_clip(frame_sun_shadow(), sun_clip, normal, false);
 }
 
 // The same for a point, spot or area emitter: one view per light, and a point
