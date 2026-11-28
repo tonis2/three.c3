@@ -227,7 +227,7 @@ fn void usage()
 	io::printn("  --frames <n>          run n frames and stop — implies --headless");
 	io::printn("  --every <n>           with --frames, shoot every n frames: shot-%03d.png");
 	io::printn("  --camera <yaw,pitch,distance>   look from here, over whatever the script set");
-	io::printn("  --quest [scale]       draw like a Quest 3 eye: its pixels per degree, 4x MSAA,");
+	io::printn("  --quest [scale]       draw like a Quest 3 eye: its pixels per degree, 2x MSAA,");
 	io::printn("                        its passes; scale as debug.three.xr_scale (1.0)");
 	io::printn("  --vr                  render to a PCVR headset over OpenXR (PCVR profile)");
 	io::printn("  --profile <name>      render preset: desktop, pcvr, or quest");

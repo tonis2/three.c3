@@ -31,6 +31,8 @@ fn void override_parser_applies_valid_values_and_rejects_bad_ones() @test
 	test::@check(p.apply_tune("profile=quest"), "switching preset via tune works");
 	test::@check(p.preset == QUEST && p.shadow_filter == ONE_TAP, "preset switch applied");
 
+	test::@check(p.apply_tune("msaa=4"), "msaa=4 accepted");
+	test::@check(p.msaa == 4, "msaa updated to 4");
 	test::@check(p.apply_tune("msaa=2"), "msaa=2 accepted");
 	test::@check(p.msaa == 2, "msaa updated to 2");
 	test::@check(!p.apply_tune("msaa=8"), "unsupported msaa rejected");

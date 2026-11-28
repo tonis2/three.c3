@@ -17,8 +17,8 @@ import std::math;
 // against 5.6 ms at 0.7.
 const float XR_RENDER_SCALE = 1.0f;
 
-// Samples per pixel for the eyes: 4x MSAA, kept on the tile and resolved there.
-const uint XR_MSAA = 4;
+// Samples per pixel for the eyes: 2x MSAA, kept on the tile and resolved there.
+const uint XR_MSAA = 2;
 
 // A Quest 3 eye as its runtime reports it: 1760 rows recommended, over a view 44
 // degrees up and 55 down (`xr: left eye fov` on the headset: 0.7679 and -0.9599
