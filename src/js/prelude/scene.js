@@ -495,6 +495,7 @@ export class Scene extends Object3D {
 			throw new TypeError('scene.export(path) wants a path to write a .glb to');
 		}
 		let flatten = false;
+		let externalRefs = false;
 		let bake = 0;
 		let textures = 0;
 		let root = this;
@@ -510,6 +511,12 @@ export class Scene extends Object3D {
 					throw new TypeError('scene.export options.flatten is true or false');
 				}
 				flatten = options.flatten;
+			}
+			if (options.externalRefs !== undefined) {
+				if (typeof options.externalRefs !== 'boolean') {
+					throw new TypeError('scene.export options.externalRefs is true or false');
+				}
+				externalRefs = options.externalRefs;
 			}
 			if (options.bake !== undefined && options.bake !== false) {
 				if (options.bake === true) {
@@ -568,8 +575,27 @@ export class Scene extends Object3D {
 		// copy of a script's extras to read.
 		const extras = [];
 		const standIns = [];
+		const extRefs = [];
+		const diffExtras = (o) => {
+			const e = o.extras;
+			if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+			const base = o._baseExtras;
+			if (!base) return Object.keys(e).length ? e : null;
+			const out = {};
+			for (const [k, v] of Object.entries(e)) {
+				if (JSON.stringify(v) !== JSON.stringify(base[k])) out[k] = v;
+			}
+			return Object.keys(out).length ? out : null;
+		};
 		const gather = (o) => {
 			if (o._h === null) return;
+			const ref = externalRefs && o !== root ? o._externalRef : null;
+			if (ref && typeof ref.path === 'string' && ref.path.length > 0) {
+				extRefs.push(o._h, ref.path, typeof ref.node === 'string' ? ref.node : '', ref.instanced ? '1' : '');
+				const own = diffExtras(o);
+				if (own) extras.push(o._h, JSON.stringify(own));
+				return;
+			}
 			const e = o.extras;
 			if (e && typeof e === 'object' && !Array.isArray(e) && Object.keys(e).length) extras.push(o._h, JSON.stringify(e));
 			if ((o._standsIn === 'light' && light) || (o._standsIn === 'camera' && camera)) standIns.push(o._h);
@@ -577,7 +603,7 @@ export class Scene extends Object3D {
 		};
 		gather(root);
 		return H.exportScene(this._sid, path, flatten, bake, textures, root === this ? null : root._h, camera, light,
-			extras, fileExtras, standIns);
+			extras, fileExtras, standIns, extRefs);
 	}
 
 	// -------------------------------------------------------------------

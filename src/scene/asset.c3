@@ -449,6 +449,7 @@ struct AssetInstance
 struct AssetNode
 {
 	String name; // owned
+	String uid;  // owned, glTF 2.1 node uid or ""
 
 	Vec3 position;
 	Quaternionf rotation;
@@ -481,6 +482,10 @@ struct AssetNode
 	// or -1 for the ordinary node the file said nothing about. Filled by
 	// `record_physics`, which runs after this list is built.
 	int body;
+
+	// Index into `Asset.external_files` for a glTF 2.1 external asset reference,
+	// or -1 for an ordinary node.
+	int external_file;
 
 	// Indices into `Asset.nodes`. Owned.
 	List{uint} children;
@@ -653,11 +658,27 @@ fn void free_navigation(Asset* asset)
 	asset.nav_profiles = { };
 }
 
+<*
+ One resolved entry from glTF 2.1's top-level `files` array.
+ `path` is the referenced file path (relative URI resolved against the parent
+ asset's directory, with any `#id` fragment stripped into `node`). `asset` is
+ populated once the parent asset is adopted into `Assets`.
+*>
+struct AssetExternalFile
+{
+	String name; // owned
+	String uri;  // owned
+	String path; // owned
+	String node; // owned (#fragment target uid/name, or "" for whole file)
+	AssetId asset;
+}
+
 struct Asset
 {
 	String path; // owned
 	List{GpuMesh} meshes;
 	collision::Aabb3 bounds;
+	List{AssetExternalFile} external_files;
 
 	// The file's skins, or empty for the overwhelming majority of files that have
 	// none. `AssetNode.skin` indexes this.
@@ -954,6 +975,12 @@ struct PlacedNode
 	// A synthesized entry — a primitive, an instanced copy, a collider proxy —
 	// carries the extras of the node it came from.
 	String extras;
+	// Default `extras` from an external asset's root node (merged underneath
+	// `extras` by the instantiator), borrowed or "".
+	String base_extras;
+	// Which loaded asset owns `mesh` and `file_body` (differs from the flattened
+	// asset for nodes expanded from glTF 2.1 external file references).
+	AssetId asset;
 
 	// Index into the flattened list, or -1 for a root.
 	int parent;
@@ -1507,6 +1534,15 @@ fn void free_asset_memory(Gpu* gpu, Asset* asset)
 		asset.terrain.colors.free();
 	}
 	if (asset.has_merged) asset.merged.free();
+	foreach (&ef : asset.external_files)
+	{
+		if (ef.name.len > 0) ef.name.free(mem);
+		if (ef.uri.len > 0) ef.uri.free(mem);
+		if (ef.path.len > 0) ef.path.free(mem);
+		if (ef.node.len > 0) ef.node.free(mem);
+	}
+	asset.external_files.free();
+	asset.external_files = { };
 	if (asset.extras.len > 0) asset.extras.free(mem);
 	if (asset.path.len > 0) asset.path.free(mem);
 }
@@ -1588,8 +1624,6 @@ fn void Assets.flatten(&self, AssetId asset, List{PlacedNode}* out, bool skeleto
 	// The option is asked of a file that has nothing to say about physics on
 	// every kit and every prop, so it costs one bool and the walk below is the
 	// one it always was.
-	bool authored = physics && loaded.has_physics;
-
 	if (loaded.nodes.len() == 0)
 	{
 		foreach (i, &mesh : loaded.meshes)
@@ -1597,6 +1631,7 @@ fn void Assets.flatten(&self, AssetId asset, List{PlacedNode}* out, bool skeleto
 			out.push(
 				{
 					.name = mesh.name,
+					.asset = asset,
 					.parent = -1,
 					.owner = -1,
 					.mesh = (int)i,
@@ -1626,7 +1661,7 @@ fn void Assets.flatten(&self, AssetId asset, List{PlacedNode}* out, bool skeleto
 		prunable = skeleton ? (bool[]) { } : prunable_joints(loaded);
 		foreach (root : loaded.roots)
 		{
-			self.flatten_node(asset, root, -1, out, prunable, authored);
+			self.flatten_node(asset, root, -1, out, prunable, physics);
 		}
 	};
 }
@@ -1712,7 +1747,10 @@ fn void Assets.flatten_node(
 	int parent,
 	List{PlacedNode}* out,
 	bool[] prunable = { },
-	bool physics = false
+	bool physics = false,
+	int depth = 0,
+	bool zero_translation = false,
+	bool strip_group_extras = false
 )
 {
 	Asset* loaded = self.slot(asset);
@@ -1720,13 +1758,61 @@ fn void Assets.flatten_node(
 	if (index < prunable.len && prunable[index]) return;
 	AssetNode* source = &loaded.nodes[index];
 
+	// glTF 2.1 external file reference: emit this node as the placement root and
+	// expand the referenced external asset (or `#id` target node) underneath it.
+	if (source.external_file >= 0 && source.external_file < (int)loaded.external_files.len())
+	{
+		int here = (int)out.len();
+		out.push(
+			{
+				.name = source.name,
+				.extras = strip_group_extras ? "" : source.extras,
+				.asset = asset,
+				.parent = parent,
+				.owner = parent,
+				.mesh = -1,
+				.gltf_node = depth == 0 ? (int)index : -1,
+				.position = zero_translation ? (Vec3) { 0, 0, 0 } : source.position,
+				.rotation = source.rotation,
+				.scale = source.scale,
+				.color = NO_TINT,
+				.skin = -1,
+				.collides = false,
+				.file_body = -1,
+			}
+		);
+		AssetExternalFile* ef = &loaded.external_files[(sz)source.external_file];
+		if (ef.asset.is_set() && depth < 8)
+		{
+			if (source.instances.len() > 0)
+			{
+				foreach (&copy : source.instances)
+				{
+					self.flatten_external_copy(ef.asset, ef.node, here, copy, out, physics, depth + 1);
+				}
+			}
+			else
+			{
+				self.flatten_external_into(ef.asset, ef.node, here, out, physics, depth + 1);
+			}
+		}
+		sz ext_children = self.slot(asset).nodes[index].children.len();
+		for (sz i = 0; i < ext_children; i++)
+		{
+			self.flatten_node(asset, self.slot(asset).nodes[index].children[i], here, out, prunable, physics, depth);
+		}
+		return;
+	}
+
+	bool authored = physics && loaded.has_physics;
+
 	// **The file says what collides.** With the option on, a node is in the
 	// spatial index exactly when the file gave it a collider whose geometry *is*
 	// the drawn mesh, and every other mesh node of the file is out. A collider
 	// with a proxy — an implicit shape, or a convex hull — is swept as the proxy
 	// child below and its drawing is out with the rest.
-	AssetBody* body = physics && source.body >= 0 ? &loaded.bodies[(sz)source.body] : null;
-	bool draws_collide = !physics
+	AssetBody* body = authored && source.body >= 0 ? &loaded.bodies[(sz)source.body] : null;
+	bool draws_collide = !authored
 		|| (body != null && body.has_collider && body.proxy < 0 && body.geometry_node == (int)index);
 	// A proxy is placed only where there is one to place: a file loaded with no
 	// device has none, and a mesh collider never had one.
@@ -1765,16 +1851,18 @@ fn void Assets.flatten_node(
 	// It also gives the character one node you can move: dragging it moves the
 	// whole posed mesh, which is the reading anybody would expect.
 	bool skinned = source.skin >= 0 && source.mesh_count > 0;
+	Vec3 pos = (skinned || zero_translation) ? (Vec3) { 0, 0, 0 } : source.position;
 
 	out.push(
 		{
 			.name = source.name,
-			.extras = source.extras,
+			.extras = (strip_group_extras && !draws_itself) ? "" : source.extras,
+			.asset = asset,
 			.parent = skinned ? -1 : parent,
 			.owner = parent,
 			.mesh = draws_itself ? (int)source.first_mesh : -1,
-			.gltf_node = (int)index,
-			.position = skinned ? (Vec3) { 0, 0, 0 } : source.position,
+			.gltf_node = depth == 0 ? (int)index : -1,
+			.position = pos,
 			.rotation = skinned ? NO_ROTATION : source.rotation,
 			.scale = skinned ? (Vec3) { 1, 1, 1 } : source.scale,
 			.color = NO_TINT,
@@ -1788,7 +1876,7 @@ fn void Assets.flatten_node(
 	// world transform, scale included, is what places it, which is exactly how
 	// `Gltf.collider_world_shape` composes one. An instanced node places one per
 	// copy instead; see below.
-	if (proxy >= 0 && !instanced) out.push(collider_proxy(body, source, proxy, here, { 0, 0, 0 }, NO_ROTATION, { 1, 1, 1 }));
+	if (proxy >= 0 && !instanced) out.push(collider_proxy(asset, body, source, proxy, here, { 0, 0, 0 }, NO_ROTATION, { 1, 1, 1 }));
 
 	if (instanced)
 	{
@@ -1800,7 +1888,7 @@ fn void Assets.flatten_node(
 		{
 			for (uint i = 0; i < source.mesh_count; i++)
 			{
-				PlacedNode child = primitive_child(loaded, source, i, here, draws_collide, one_carries && i > 0 ? -1 : copies_carry);
+				PlacedNode child = primitive_child(asset, loaded, source, i, here, draws_collide, one_carries && i > 0 ? -1 : copies_carry);
 				child.position = copy.position;
 				child.rotation = copy.rotation;
 				child.scale = copy.scale;
@@ -1813,14 +1901,14 @@ fn void Assets.flatten_node(
 			}
 			// One proxy per copy, carrying the copy's own transform. The copies are
 			// siblings under the node group, so the proxy is too.
-			if (proxy >= 0) out.push(collider_proxy(body, source, proxy, here, copy.position, copy.rotation, copy.scale));
+			if (proxy >= 0) out.push(collider_proxy(asset, body, source, proxy, here, copy.position, copy.rotation, copy.scale));
 		}
 	}
 	else if (!draws_itself)
 	{
 		for (uint i = 0; i < source.mesh_count; i++)
 		{
-			out.push(primitive_child(loaded, source, i, here, draws_collide, one_carries && i > 0 ? -1 : copies_carry));
+			out.push(primitive_child(asset, loaded, source, i, here, draws_collide, one_carries && i > 0 ? -1 : copies_carry));
 		}
 	}
 
@@ -1829,8 +1917,213 @@ fn void Assets.flatten_node(
 	sz children = self.slot(asset).nodes[index].children.len();
 	for (sz i = 0; i < children; i++)
 	{
-		self.flatten_node(asset, self.slot(asset).nodes[index].children[i], here, out, prunable, physics);
+		self.flatten_node(asset, self.slot(asset).nodes[index].children[i], here, out, prunable, physics, depth);
 	}
+}
+
+fn int find_target_node(Asset* target, String target_id) @local
+{
+	foreach (i, &n : target.nodes)
+	{
+		if (n.uid.len > 0 && n.uid == target_id) return (int)i;
+	}
+	foreach (i, &n : target.nodes)
+	{
+		if (n.name == target_id) return (int)i;
+	}
+	return -1;
+}
+
+fn void Assets.flatten_external_into(
+	&self,
+	AssetId target_id,
+	String node_name,
+	int parent_row,
+	List{PlacedNode}* out,
+	bool physics,
+	int depth
+)
+{
+	Asset* target = self.slot(target_id);
+	if (target == null) return;
+
+	if (node_name.len > 0)
+	{
+		int found = find_target_node(target, node_name);
+		if (found < 0) return;
+		AssetNode* tn = &target.nodes[(sz)found];
+		if (tn.extras.len > 0) out.get_ref((usz)parent_row).base_extras = tn.extras;
+
+		if (tn.mesh_count == 0 && tn.instances.len() == 0 && tn.external_file < 0)
+		{
+			// Assembly/group target (e.g. house_stone): hoist its children directly under
+			// parent_row, stripping its gallery translation and preserving any root scale/rot.
+			int attach = parent_row;
+			bool has_rs = tn.rotation.i != 0 || tn.rotation.j != 0 || tn.rotation.k != 0 || tn.rotation.l != 1
+				|| tn.scale.x != 1 || tn.scale.y != 1 || tn.scale.z != 1;
+			if (has_rs)
+			{
+				attach = (int)out.len();
+				out.push({
+					.name = tn.name,
+					.asset = target_id,
+					.parent = parent_row,
+					.owner = parent_row,
+					.mesh = -1,
+					.gltf_node = -1,
+					.position = { 0, 0, 0 },
+					.rotation = tn.rotation,
+					.scale = tn.scale,
+					.color = NO_TINT,
+					.skin = -1,
+					.collides = false,
+					.file_body = -1,
+				});
+			}
+			bool authored = physics && target.has_physics;
+			AssetBody* body = authored && tn.body >= 0 ? &target.bodies[(sz)tn.body] : null;
+			if (body != null && body.has_collider && body.proxy >= 0)
+			{
+				out.push(collider_proxy(target_id, body, tn, body.proxy, attach, { 0, 0, 0 }, NO_ROTATION, { 1, 1, 1 }));
+			}
+			sz kids = tn.children.len();
+			for (sz i = 0; i < kids; i++)
+			{
+				self.flatten_node(target_id, self.slot(target_id).nodes[(sz)found].children[i], attach, out, {}, physics, depth);
+			}
+			return;
+		}
+		self.flatten_node(target_id, (uint)found, parent_row, out, {}, physics, depth, zero_translation: true, strip_group_extras: true);
+		return;
+	}
+
+	if (target.nodes.len() == 0)
+	{
+		foreach (i, &mesh : target.meshes)
+		{
+			out.push({
+				.name = mesh.name,
+				.asset = target_id,
+				.parent = parent_row,
+				.owner = parent_row,
+				.mesh = (int)i,
+				.gltf_node = -1,
+				.position = { 0, 0, 0 },
+				.rotation = NO_ROTATION,
+				.scale = { 1, 1, 1 },
+				.color = NO_TINT,
+				.skin = -1,
+				.collides = true,
+				.file_body = -1,
+			});
+		}
+		return;
+	}
+
+	if (target.roots.len() == 1)
+	{
+		uint r = target.roots[0];
+		AssetNode* rn = &target.nodes[r];
+		if (rn.extras.len > 0) out.get_ref((usz)parent_row).base_extras = rn.extras;
+		bool id_trs = rn.position.x == 0 && rn.position.y == 0 && rn.position.z == 0
+			&& rn.rotation.i == 0 && rn.rotation.j == 0 && rn.rotation.k == 0 && rn.rotation.l == 1
+			&& rn.scale.x == 1 && rn.scale.y == 1 && rn.scale.z == 1;
+		if (rn.mesh_count == 0 && rn.instances.len() == 0 && rn.external_file < 0 && id_trs)
+		{
+			sz kids = rn.children.len();
+			for (sz i = 0; i < kids; i++)
+			{
+				self.flatten_node(target_id, self.slot(target_id).nodes[r].children[i], parent_row, out, {}, physics, depth);
+			}
+			return;
+		}
+		self.flatten_node(target_id, r, parent_row, out, {}, physics, depth, zero_translation: false, strip_group_extras: true);
+		return;
+	}
+
+	sz roots = target.roots.len();
+	for (sz i = 0; i < roots; i++)
+	{
+		self.flatten_node(target_id, self.slot(target_id).roots[i], parent_row, out, {}, physics, depth);
+	}
+}
+
+fn void Assets.flatten_external_copy(
+	&self,
+	AssetId target_id,
+	String node_name,
+	int parent_row,
+	AssetInstance* copy,
+	List{PlacedNode}* out,
+	bool physics,
+	int depth
+)
+{
+	Asset* target = self.slot(target_id);
+	if (target == null) return;
+
+	// Fast path for instanced single-mesh cover (grass, wheat): emit the mesh
+	// node directly at the instance TRS with zero wrapper group overhead.
+	int single_idx = -1;
+	if (node_name.len > 0)
+	{
+		single_idx = find_target_node(target, node_name);
+	}
+	else if (target.roots.len() == 1)
+	{
+		single_idx = (int)target.roots[0];
+	}
+	if (single_idx >= 0)
+	{
+		AssetNode* tn = &target.nodes[(sz)single_idx];
+		if (tn.mesh_count == 1 && tn.children.len() == 0 && tn.instances.len() == 0 && tn.external_file < 0)
+		{
+			bool authored = physics && target.has_physics;
+			AssetBody* body = authored && tn.body >= 0 ? &target.bodies[(sz)tn.body] : null;
+			bool draws_collide = !authored
+				|| (body != null && body.has_collider && body.proxy < 0 && body.geometry_node == single_idx);
+			int carried = (body != null && body.gltf_node == single_idx && body.proxy < 0) ? tn.body : -1;
+			out.push({
+				.name = tn.name,
+				.extras = tn.extras,
+				.asset = target_id,
+				.parent = parent_row,
+				.owner = parent_row,
+				.mesh = (int)tn.first_mesh,
+				.gltf_node = -1,
+				.position = copy.position,
+				.rotation = copy.rotation,
+				.scale = copy.scale,
+				.color = copy.color,
+				.skin = -1,
+				.collides = draws_collide,
+				.file_body = carried,
+			});
+			if (body != null && body.has_collider && body.proxy >= 0)
+			{
+				out.push(collider_proxy(target_id, body, tn, body.proxy, parent_row, copy.position, copy.rotation, copy.scale));
+			}
+			return;
+		}
+	}
+
+	int copy_row = (int)out.len();
+	out.push({
+		.name = node_name,
+		.asset = target_id,
+		.parent = parent_row,
+		.owner = parent_row,
+		.mesh = -1,
+		.gltf_node = -1,
+		.position = copy.position,
+		.rotation = copy.rotation,
+		.scale = copy.scale,
+		.color = copy.color,
+		.skin = -1,
+		.collides = false,
+		.file_body = -1,
+	});
+	self.flatten_external_into(target_id, node_name, copy_row, out, physics, depth);
 }
 
 <*
@@ -1842,11 +2135,12 @@ fn void Assets.flatten_node(
  to each separately — which keeps a thousand instanced weeds out of the index
  rather than merely rejected a thousand times.
 *>
-fn PlacedNode primitive_child(Asset* loaded, AssetNode* source, uint i, int parent, bool collides, int body) @local
+fn PlacedNode primitive_child(AssetId asset, Asset* loaded, AssetNode* source, uint i, int parent, bool collides, int body) @local
 {
 	return {
 		.name = loaded.meshes[(sz)(source.first_mesh + i)].name,
 		.extras = source.extras,
+		.asset = asset,
 		.parent = parent,
 		.owner = parent,
 		.mesh = (int)(source.first_mesh + i),
@@ -1869,11 +2163,12 @@ fn PlacedNode primitive_child(Asset* loaded, AssetNode* source, uint i, int pare
  seen. Without the flag a node that draws nothing is in no query at all, which
  is why a box collider had no way to exist here before.
 *>
-fn PlacedNode collider_proxy(AssetBody* body, AssetNode* source, int mesh, int parent, Vec3 position, Quaternionf rotation, Vec3 scale) @local
+fn PlacedNode collider_proxy(AssetId asset, AssetBody* body, AssetNode* source, int mesh, int parent, Vec3 position, Quaternionf rotation, Vec3 scale) @local
 {
 	return {
 		.name = body.name,
 		.extras = source.extras,
+		.asset = asset,
 		.parent = parent,
 		.owner = parent,
 		.mesh = mesh,
@@ -2500,7 +2795,34 @@ fn AssetId Assets.adopt(&self, Gpu* gpu, Asset asset)
 	// loop, because an implicit shape's proxy is pushed onto the end of
 	// `asset.meshes` and would otherwise shift the ranges the nodes just took.
 	self.record_physics(gpu, &asset, &asset.stream);
-	return self.claim_slot(asset);
+	AssetId id = self.claim_slot(asset);
+
+	// Resolve glTF 2.1 external file references into cached AssetIds. Re-fetch
+	// the slot on every step because `self.load` can grow `self.assets`.
+	sz ext_count = self.slot(id).external_files.len();
+	for (sz i = 0; i < ext_count; i++)
+	{
+		Asset* owner = self.slot(id);
+		if (owner == null || i >= owner.external_files.len()) break;
+		if (owner.external_files[i].path.len == 0) continue;
+		@pool()
+		{
+			String sub_path = owner.external_files[i].path.tcopy();
+			AssetId? loaded = self.load(gpu, sub_path);
+			owner = self.slot(id);
+			if (owner == null || i >= owner.external_files.len()) return id;
+			if (try loaded)
+			{
+				owner.external_files[i].asset = loaded;
+			}
+			else if (catch err = loaded)
+			{
+				io::printfn("three: could not load external asset '%s' (referenced by '%s'): %s",
+					owner.external_files[i].uri, owner.path, err);
+			}
+		};
+	}
+	return id;
 }
 
 <*
@@ -2571,6 +2893,14 @@ fn Asset? read_asset(String path, BasisTargets targets, bool ahead = false, int*
 		asset.meshes.free();
 		asset.images.free();
 		free_navigation(&asset);
+		foreach (&ef : asset.external_files)
+		{
+			if (ef.name.len > 0) ef.name.free(mem);
+			if (ef.uri.len > 0) ef.uri.free(mem);
+			if (ef.path.len > 0) ef.path.free(mem);
+			if (ef.node.len > 0) ef.node.free(mem);
+		}
+		asset.external_files.free();
 		asset.path.free(mem);
 	}
 
@@ -2583,7 +2913,7 @@ fn Asset? read_asset(String path, BasisTargets targets, bool ahead = false, int*
 	asset.stream.load_all_buffers()!;
 	asset.stream.load_all_images()!;
 
-	if (asset.stream.gltf.meshes.len() == 0) return ASSET_HAS_NO_MESHES~;
+	if (asset.stream.gltf.meshes.len() == 0 && asset.stream.gltf.files.len() == 0) return ASSET_HAS_NO_MESHES~;
 
 	asset.meshes.init(mem, 8);
 	asset.images.memo.init(mem, 4);
@@ -2648,6 +2978,7 @@ fn Asset? read_asset(String path, BasisTargets targets, bool ahead = false, int*
 
 	if (asset.stream.gltf.extras_json.len > 0) asset.extras = asset.stream.gltf.extras_json.copy(mem);
 	record_skins(&asset, &asset.stream);
+	record_external_files(&asset, &asset.stream);
 	record_nodes(&asset, &asset.stream, mesh_first.array_view(), mesh_count.array_view());
 	record_lights(&asset, &asset.stream);
 	record_navigation(&asset, &asset.stream);
@@ -2826,6 +3157,105 @@ fn void record_skins(Asset* asset, gltf::GltfStream* stream) @local
  answers the question for every one of those cases with one pass, and is the same
  answer for a well-formed file.
 *>
+// Resolve a relative glTF URI against the parent asset's file path, normalizing
+// `.` and `..` segments so desktop paths and Android AssetManager paths both
+// produce canonical cache keys.
+fn String resolve_external_path(String base_file, String rel_uri) @local
+{
+	if (rel_uri.len == 0) return "";
+	@pool()
+	{
+		bool abs = rel_uri[0] == '/';
+		String combined;
+		if (abs)
+		{
+			combined = rel_uri;
+		}
+		else
+		{
+			sz last_slash = -1;
+			for (sz i = 0; i < base_file.len; i++)
+			{
+				if (base_file[i] == '/' || base_file[i] == '\\') last_slash = i;
+			}
+			if (last_slash >= 0)
+			{
+				abs = base_file[0] == '/';
+				combined = string::tformat("%s/%s", base_file[0:last_slash], rel_uri);
+			}
+			else
+			{
+				combined = rel_uri;
+			}
+		}
+
+		List{String} parts;
+		parts.tinit(16);
+		sz start = 0;
+		for (sz i = 0; i <= combined.len; i++)
+		{
+			if (i == combined.len || combined[i] == '/' || combined[i] == '\\')
+			{
+				String seg = combined[start:i - start];
+				start = i + 1;
+				if (seg.len == 0 || seg == ".") continue;
+				if (seg == "..")
+				{
+					if (parts.len() > 0 && parts[^1] != "..")
+					{
+						(void)parts.pop();
+					}
+					else if (!abs)
+					{
+						parts.push(seg);
+					}
+				}
+				else
+				{
+					parts.push(seg);
+				}
+			}
+		}
+
+		DString out;
+		out.tinit(combined.len + 2);
+		if (abs) out.append_char('/');
+		foreach (i, seg : parts)
+		{
+			if (i > 0) out.append_char('/');
+			out.append_string(seg);
+		}
+		return out.copy_str(mem);
+	};
+}
+
+fn void record_external_files(Asset* asset, gltf::GltfStream* stream) @local
+{
+	sz count = stream.gltf.files.len();
+	if (count == 0) return;
+
+	asset.external_files.init(mem, count);
+	foreach (&ef : stream.gltf.files)
+	{
+		AssetExternalFile rec = { .asset = NO_ASSET };
+		if (ef.name.len > 0) rec.name = ef.name.copy(mem);
+		if (ef.uri.len > 0)
+		{
+			rec.uri = ef.uri.copy(mem);
+			sz hash = -1;
+			for (sz i = 0; i < ef.uri.len; i++)
+			{
+				if (ef.uri[i] == '#') { hash = i; break; }
+			}
+			String file_part = hash >= 0 ? ef.uri[0:hash] : ef.uri;
+			String node_part = hash >= 0 && hash + 1 < ef.uri.len ? ef.uri[hash + 1..] : "";
+			rec.path = resolve_external_path(asset.path, file_part);
+			if (node_part.len > 0) rec.node = node_part.copy(mem);
+		}
+		asset.external_files.push(rec);
+	}
+}
+
 fn void record_nodes(Asset* asset, gltf::GltfStream* stream, uint[] mesh_first, uint[] mesh_count) @local
 {
 	sz count = stream.gltf.nodes.len();
@@ -2839,9 +3269,11 @@ fn void record_nodes(Asset* asset, gltf::GltfStream* stream, uint[] mesh_first, 
 
 	foreach (&source : stream.gltf.nodes)
 	{
-		AssetNode node = { .scale = { 1, 1, 1 }, .rotation = NO_ROTATION, .skin = -1, .body = -1 };
+		AssetNode node = { .scale = { 1, 1, 1 }, .rotation = NO_ROTATION, .skin = -1, .body = -1, .external_file = -1 };
 		if (source.name.len > 0) node.name = source.name.copy(mem);
+		if (source.uid.len > 0) node.uid = source.uid.copy(mem);
 		if (source.extras_json.len > 0) node.extras = source.extras_json.copy(mem);
+		if (source.file >= 0 && source.file < (int)asset.external_files.len()) node.external_file = source.file;
 
 		decompose(source.local_matrix(), &node.position, &node.rotation, &node.scale);
 
@@ -3087,6 +3519,7 @@ fn void free_nodes(Asset* asset) @local
 	foreach (&node : asset.nodes)
 	{
 		if (node.name.len > 0) node.name.free(mem);
+		if (node.uid.len > 0) node.uid.free(mem);
 		if (node.extras.len > 0) node.extras.free(mem);
 		node.children.free();
 		node.instances.free();

@@ -1301,9 +1301,10 @@ fn NodeId Scene.instantiate(
 
 	foreach (&entry : placed)
 	{
+		AssetId owner_asset = entry.asset.is_set() ? entry.asset : asset;
 		NodeId into = entry.parent < 0 ? group : created[entry.parent];
 		NodeId id   = entry.mesh < 0 ? self.add_group(into, entry.name)
-			: self.add_mesh(asset, (uint)entry.mesh, into, entry.name);
+			: self.add_mesh(owner_asset, (uint)entry.mesh, into, entry.name);
 
 		Node* node = self.node(id);
 		node.position = entry.position;
@@ -1321,7 +1322,7 @@ fn NodeId Scene.instantiate(
 		node.collision_only = entry.collision_only;
 		if (entry.file_body >= 0)
 		{
-			node.file_body_asset = asset;
+			node.file_body_asset = owner_asset;
 			node.file_body = entry.file_body;
 		}
 		// The rest pose, which is a baked frame like any other — so this node draws

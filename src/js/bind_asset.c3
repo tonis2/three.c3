@@ -1476,6 +1476,95 @@ struct ExportAnswer
 }
 
 <*
+ Compute a relative URI from the directory of `from_file` to `to_file`,
+ optionally appending `#fragment`. Both paths are normalized slash-separated
+ strings as resolved by the runtime.
+*>
+fn String relative_external_uri(Allocator alloc, String from_file, String to_file, String fragment) @local
+{
+	@pool()
+	{
+		List{String} from_dir;
+		from_dir.tinit(16);
+		List{String} to_parts;
+		to_parts.tinit(16);
+
+		// Split `from_file` into directory segments (drop filename).
+		sz last_slash = -1;
+		for (sz i = 0; i < from_file.len; i++)
+		{
+			if (from_file[i] == '/' || from_file[i] == '\\') last_slash = i;
+		}
+		String from_base = last_slash >= 0 ? from_file[0:last_slash] : "";
+		sz start = 0;
+		for (sz i = 0; i <= from_base.len; i++)
+		{
+			if (i == from_base.len || from_base[i] == '/' || from_base[i] == '\\')
+			{
+				String seg = from_base[start:i - start];
+				start = i + 1;
+				if (seg.len == 0 || seg == ".") continue;
+				if (seg == ".." && from_dir.len() > 0 && from_dir[^1] != "..")
+				{
+					(void)from_dir.pop();
+				}
+				else
+				{
+					from_dir.push(seg);
+				}
+			}
+		}
+
+		start = 0;
+		for (sz i = 0; i <= to_file.len; i++)
+		{
+			if (i == to_file.len || to_file[i] == '/' || to_file[i] == '\\')
+			{
+				String seg = to_file[start:i - start];
+				start = i + 1;
+				if (seg.len == 0 || seg == ".") continue;
+				if (seg == ".." && to_parts.len() > 0 && to_parts[^1] != "..")
+				{
+					(void)to_parts.pop();
+				}
+				else
+				{
+					to_parts.push(seg);
+				}
+			}
+		}
+
+		sz common = 0;
+		while (common < from_dir.len() && common < to_parts.len() && from_dir[common] == to_parts[common])
+		{
+			common++;
+		}
+
+		DString out;
+		out.tinit(to_file.len + fragment.len + 16);
+		bool need_slash = false;
+		for (sz i = common; i < from_dir.len(); i++)
+		{
+			if (need_slash) out.append_char('/');
+			out.append_string("..");
+			need_slash = true;
+		}
+		for (sz i = common; i < to_parts.len(); i++)
+		{
+			if (need_slash) out.append_char('/');
+			out.append_string(to_parts[i]);
+			need_slash = true;
+		}
+		if (fragment.len > 0)
+		{
+			out.append_char('#');
+			out.append_string(fragment);
+		}
+		return out.copy_str(alloc);
+	};
+}
+
+<*
  `exportScene(scene, path, flatten, bake, textures, ...)` — write a scene to a
  `.glb`, and say what went into it.
 
@@ -1524,7 +1613,8 @@ fn ExportAnswer? js_export(
 	bool light,
 	js::Value extras,
 	js::Value file_extras,
-	js::Value stand_ins
+	js::Value stand_ins,
+	js::Value external_refs
 )
 {
 	if (self.pass == null) return self.js.fail("there is no scene to export in this context")~;
@@ -1578,6 +1668,24 @@ fn ExportAnswer? js_export(
 	{
 		void* data = js::data_of(self.js.get(stand_ins, i)!, self.node_class);
 		if (data) tags.stand_ins.push(unpack_id(data, NodeId));
+	}
+	long quads = self.js.length(external_refs)!;
+	for (long i = 0; i + 3 < quads; i += 4)
+	{
+		void* data = js::data_of(self.js.get(external_refs, i)!, self.node_class);
+		if (!data) continue;
+		@pool()
+		{
+			String ref_path = self.js.text(self.js.get(external_refs, i + 1)!, tmem);
+			String ref_node = self.js.text(self.js.get(external_refs, i + 2)!, tmem);
+			bool instanced  = self.js.text(self.js.get(external_refs, i + 3)!, tmem) == "1";
+			if (ref_path.len > 0)
+			{
+				String resolved_ref = self.resolve_asset(ref_path, tmem) ?? ref_path;
+				String uri = relative_external_uri(tmem, writing, resolved_ref, ref_node);
+				if (uri.len > 0) tags.set_external_ref(unpack_id(data, NodeId), uri, instanced);
+			}
+		};
 	}
 
 	// A root from another scene would walk nodes the exported one does not hold.
@@ -2206,6 +2314,10 @@ struct AssetNodeRecord
 	// The glTF node's `extras` as JSON text, "" for none. `_build` parses it into
 	// `object.extras`.
 	String extras;
+	// Default `extras` from an external asset root node, merged beneath `extras`.
+	String base_extras;
+	// Which asset owns `mesh` and `file_body`.
+	AssetId asset;
 	// Which of the asset's bodies this entry carries, or -1. See `PlacedNode`.
 	int file_body;
 }
@@ -2259,6 +2371,8 @@ fn js::Value? js_asset_nodes(JsRuntime* self, AssetId id, bool skeleton, bool ph
 			.collides = entry.collides,
 			.collision_only = entry.collision_only,
 			.extras = entry.extras,
+			.base_extras = entry.base_extras,
+			.asset = entry.asset.is_set() ? entry.asset : id,
 			.file_body = entry.file_body,
 		};
 		self.js.push(nodes, self.js.@object_of(record)!);

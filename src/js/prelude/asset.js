@@ -1038,18 +1038,26 @@ export class Asset {
 	// Every mesh in a tree on the device, then the tree. Shared by the two async
 	// doors, which differ only in how much of the file they built.
 	async _uploaded(root) {
-		const wanted = new Set();
+		const wanted = new Map();
 		root.traverse((node) => {
 			const ref = node.geometry;
-			// A Group has no geometry, and a Mesh over a generated shape has one
-			// that belongs to a different asset — neither is ours to upload.
-			if (ref && ref._asset === this._h) {
-				wanted.add(ref.mesh);
+			// Upload meshes belonging to this asset or any external glTF 2.1 asset
+			// expanded inside it.
+			if (ref && ref._asset !== undefined && ref.mesh !== undefined) {
+				let set = wanted.get(ref._asset);
+				if (!set) { set = new Set(); wanted.set(ref._asset, set); }
+				set.add(ref.mesh);
 			}
 		});
-		await Promise.all([...wanted].map((mesh) => new Promise((ok, no) => {
-			H.uploadMesh(this._h, mesh, () => ok(mesh), (why) => no(new Error(why)));
-		})));
+		const jobs = [];
+		for (const [asset, meshes] of wanted) {
+			for (const mesh of meshes) {
+				jobs.push(new Promise((ok, no) => {
+					H.uploadMesh(asset, mesh, () => ok(mesh), (why) => no(new Error(why)));
+				}));
+			}
+		}
+		await Promise.all(jobs);
 		return root;
 	}
 
@@ -1091,6 +1099,7 @@ export class Asset {
 		// The group stands for no glTF node and has nothing to carry, but a
 		// traverse that reads o.extras reaches it too.
 		root.extras = {};
+		root._externalRef = { path: this.path, node: '' };
 		this._carry(root, opt);
 		this._build(rows, -1, root, opt);
 		// After the tree, because both write the host's own camera and lights and
@@ -1157,6 +1166,8 @@ export class Asset {
 				: `no node named "${name}" number ${nth} in ${this.path} — fewer than ${nth + 1} carry that name`);
 		}
 		const root = this._build(rows, at, null, opt);
+		root._externalRef = { path: this.path, node: name };
+		root._baseExtras = { ...root.extras };
 		this._carry(root, opt);
 		return root;
 	}
@@ -1538,11 +1549,15 @@ export class Asset {
 		// rather than on identity — which is what keeps a kit of ninety pieces
 		// from compiling ninety shaders that differ in nothing.
 		//
-		// Kept on the asset, so every `instantiate` and `node()` of it shares them,
-		// as a clone shares its materials in Three.js. A level placing a kit's
-		// pieces two hundred times is then one set of materials, and `scene.export`
-		// can batch their copies, which it keys on the material.
-		const materialCache = opt.materials ? (this._materialCache ??= new Map()) : null;
+		// Kept per owning asset handle (shared across every region referencing the
+		// same external pack), so every `instantiate` and `node()` shares materials
+		// and `scene.export` / GPU instancing can batch copies cleanly.
+		const matCaches = opt.materials ? (Asset._sharedMaterials ??= new Map()) : null;
+		const cacheFor = (assetHandle) => {
+			let c = matCaches.get(assetHandle);
+			if (!c) { c = new Map(); matCaches.set(assetHandle, c); }
+			return c;
+		};
 		const built = new Array(rows.length);
 		let root = into;
 		let undo = null;
@@ -1550,8 +1565,9 @@ export class Asset {
 			const {
 				name: label, parent, owner, mesh, position: [px, py, pz], euler: [ex, ey, ez], scale: [sx, sy, sz],
 				quaternion: [qx, qy, qz, qw], gltfNode, color: [r, g, b, a], skin, collides, collisionOnly, extras,
-				fileBody,
+				baseExtras, asset: rowAsset, fileBody,
 			} = rows[i];
+			const ownerAsset = rowAsset ?? this._h;
 			// A skinned mesh is a root of the walk wherever the file hangs it (see
 			// `Assets.flatten_node`), so a subtree takes it along by where it hangs:
 			// `node('hero_armature')` is the character and not a bare skeleton.
@@ -1566,7 +1582,7 @@ export class Asset {
 			// The reference costs the same and answers all three.
 			const node = mesh < 0
 				? new Object3D()
-				: new Mesh(new MeshRef(this._h, mesh, label));
+				: new Mesh(new MeshRef(ownerAsset, mesh, label));
 			if (label) node.name = label;
 			node.position.set(px, py, pz);
 			// The Euler triple is what `node.rotation` reads back as; the
@@ -1594,19 +1610,21 @@ export class Asset {
 			// to write back as the file stated it. Only with `physics: true`.
 			if (fileBody >= 0) {
 				node._fileBody = fileBody;
-				node._fileAsset = this._h;
+				node._fileAsset = ownerAsset;
 			}
 			// The glTF node's `extras`, parsed here once per object rather than
-			// on each read. Its own object per node, so writing one copy's tags
-			// leaves the other copies' alone.
-			node.extras = extras ? JSON.parse(extras) : {};
+			// on each read. External asset root extras (`baseExtras`) are merged
+			// underneath so instance overrides win while kit tags flow through.
+			const baseObj = baseExtras ? JSON.parse(baseExtras) : null;
+			const ownObj = extras ? JSON.parse(extras) : null;
+			node.extras = baseObj && ownObj ? { ...baseObj, ...ownObj } : (ownObj ?? baseObj ?? {});
 			// Only a copy an instanced node placed has anything but white
 			// here, and only a Mesh has anywhere to put it — a group's row
 			// carries the identity and setting it would define a channel on
 			// an object that has none.
 			if (mesh >= 0 && !(r === 1 && g === 1 && b === 1 && a === 1)) node.color = [r, g, b, a];
 			if (opt.materials && mesh >= 0) {
-				const imported = this._importedMaterial(node.geometry, materialCache);
+				const imported = this._importedMaterial(node.geometry, cacheFor(ownerAsset));
 				if (imported) node.material = imported;
 			}
 			// Its pose is in the file's space, which already puts it where the file

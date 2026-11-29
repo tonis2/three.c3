@@ -392,11 +392,21 @@ struct ExportReport
  prelude collects it at `scene.export` and hands it over as JSON text, written
  verbatim. Everything here is owned.
 *>
+struct ExportExternalRef
+{
+	String uri;
+	bool instanced;
+}
+
 struct ExportExtras
 {
 	Allocator allocator;
 	// A node's `extras` object, keyed by `NodeId.key`.
 	HashMap{ulong, String} nodes;
+	// A node's glTF 2.1 external asset URI (e.g. "../packs/nature.glb#pine_a"),
+	// keyed by `NodeId.key`. When set, the node exports as a `file` reference
+	// rather than copying its subtree's meshes and textures.
+	HashMap{ulong, ExportExternalRef} external_refs;
 	// The file's own root `extras`, one entry per key.
 	List{ExportExtra} file;
 	// Nodes that held a camera or a light the export writes on a node of its own.
@@ -418,6 +428,7 @@ fn void ExportExtras.init(&self, Allocator allocator)
 {
 	self.allocator = allocator;
 	self.nodes.init(allocator);
+	self.external_refs.init(allocator);
 	self.file.init(allocator);
 	self.stand_ins.init(allocator);
 }
@@ -429,6 +440,11 @@ fn void ExportExtras.free(&self)
 		json.free(self.allocator);
 	};
 	self.nodes.free();
+	self.external_refs.@each(; ulong key, ExportExternalRef ext)
+	{
+		ext.uri.free(self.allocator);
+	};
+	self.external_refs.free();
 	foreach (extra : self.file)
 	{
 		extra.key.free(self.allocator);
@@ -470,6 +486,20 @@ fn void ExportExtras.add_file(&self, String key, String json)
  @return "The node's extras as JSON text, or empty. Borrowed"
 *>
 fn String ExportExtras.of(&self, NodeId id) => self.nodes.get(id.key()) ?? "";
+
+fn void ExportExtras.set_external_ref(&self, NodeId id, String uri, bool instanced = false)
+{
+	if (try old = self.external_refs.get(id.key())) old.uri.free(self.allocator);
+	if (uri.len == 0)
+	{
+		self.external_refs.remove(id.key());
+		return;
+	}
+	self.external_refs.set(id.key(), { .uri = uri.copy(self.allocator), .instanced = instanced });
+}
+
+fn ExportExternalRef ExportExtras.external_ref_entry(&self, NodeId id) => self.external_refs.get(id.key()) ?? {};
+fn String ExportExtras.external_ref_of(&self, NodeId id) => self.external_ref_entry(id).uri;
 
 fn bool ExportExtras.stands_in(&self, NodeId id)
 {
@@ -1048,6 +1078,23 @@ fn int? Exporter.walk(&self, NodeId id)
 		return -1;
 	}
 
+	String ext_uri = self.external_ref_of(id);
+	if (ext_uri.len > 0)
+	{
+		Vec3 position        = node.position;
+		Quaternionf rotation = node.rotation;
+		Vec3 scale           = node.scale;
+		if (id == self.top && id != self.scene.root) decompose(node.world, &position, &rotation, &scale);
+
+		uint fidx    = self.out.add_file(ext_uri, external_ref_label(ext_uri));
+		uint written = self.out.add_node(node.name, -1, -1, position, rotation, scale);
+		self.out.set_node_file(written, fidx);
+		self.write_extras(id, written);
+		self.report.nodes++;
+		self.report.instances++;
+		return (int)written;
+	}
+
 	int entry = -1;
 	// A collision proxy is a shape and not a picture — the file is what the frame
 	// shows, and the frame does not show it. The *node* is still written, because
@@ -1182,6 +1229,7 @@ fn Node* Exporter.collapsible(&self, NodeId id)
 	Node* node = self.scene.node(id);
 	if (node == null) return null;
 	if (node.material == LINE_MATERIAL || !node.visible) return null;
+	if (self.external_ref_of(id).len > 0) return null;
 	if (node.children.len() > 0) return null;
 	if (!node.asset.is_set()) return null;
 	// A collision proxy is not drawn, so it is not a copy of anything; its owner
@@ -1219,6 +1267,24 @@ fn int batch_of(List{ExportBatch}* batches, AssetId asset, uint mesh, uint mater
 
 // The node's extras, or empty.
 fn String Exporter.extras_of(&self, NodeId id) => self.extras == null ? "" : self.extras.of(id);
+
+// The node's external glTF 2.1 URI, or empty.
+fn String Exporter.external_ref_of(&self, NodeId id) => self.extras == null ? "" : self.extras.external_ref_of(id);
+
+// A short human-readable label for a `files` entry: the `#fragment` if present,
+// otherwise the filename without directory.
+fn String external_ref_label(String uri) @local
+{
+	sz hash = -1;
+	sz slash = -1;
+	for (sz i = 0; i < uri.len; i++)
+	{
+		if (uri[i] == '#' && hash < 0) hash = i;
+		if (hash < 0 && (uri[i] == '/' || uri[i] == '\\')) slash = i;
+	}
+	if (hash >= 0 && hash + 1 < uri.len) return uri[hash + 1..];
+	return slash >= 0 && slash + 1 < uri.len ? uri[slash + 1..] : uri;
+}
 
 <*
  The body the file gave this node, or null.
@@ -1407,22 +1473,41 @@ fn int? Exporter.flatten_scene(&self)
 	batches.init(mem, 8);
 	List{NodeId} markers;
 	markers.init(mem, 8);
+	List{NodeId} ext_singles;
+	ext_singles.init(mem, 16);
+	List{ExternalBatch} ext_batches;
+	ext_batches.init(mem, 4);
 	defer
 	{
 		foreach (&batch : batches) batch.members.free();
 		batches.free();
 		markers.free();
+		ext_singles.free();
+		foreach (&eb : ext_batches) eb.members.free();
+		ext_batches.free();
 	}
-	self.gather(self.top, &batches, &markers)!;
+	self.gather(self.top, &batches, &markers, &ext_singles, &ext_batches)!;
 
 	List{uint} children;
-	children.init(mem, batches.len() + markers.len() + 1);
+	children.init(mem, batches.len() + markers.len() + ext_singles.len() + ext_batches.len() + 1);
 	defer children.free();
 
 	foreach (&batch : batches)
 	{
 		int built = batch.members.len() > 1 ? self.instanced_node(batch, true)! : self.placed_node(batch.members[0])!;
 		if (built >= 0) children.push((uint)built);
+	}
+	foreach (ext_id : ext_singles) children.push(self.placed_external(ext_id, self.external_ref_of(ext_id)));
+	foreach (&eb : ext_batches)
+	{
+		if (eb.members.len() > 1)
+		{
+			children.push(self.instanced_external(eb));
+		}
+		else
+		{
+			children.push(self.placed_external(eb.members[0], eb.uri));
+		}
 	}
 	foreach (marker : markers) children.push(self.placed_marker(marker));
 
@@ -1434,6 +1519,97 @@ fn int? Exporter.flatten_scene(&self)
 	foreach (child : children) self.out.add_child(written, child);
 	self.report.nodes++;
 	return (int)written;
+}
+
+struct ExternalBatch
+{
+	String uri;
+	List{NodeId} members;
+}
+
+fn int external_batch_of(List{ExternalBatch}* batches, String uri) @local
+{
+	foreach (i, &b : batches)
+	{
+		if (b.uri == uri) return (int)i;
+	}
+	return -1;
+}
+
+fn uint Exporter.placed_external(&self, NodeId id, String uri)
+{
+	Node* node = self.scene.node(id);
+	Vec3 position;
+	Quaternionf rotation;
+	Vec3 scale;
+	decompose(node.world, &position, &rotation, &scale);
+
+	uint fidx    = self.out.add_file(uri, external_ref_label(uri));
+	uint written = self.out.add_node(node.name, -1, -1, position, rotation, scale);
+	self.out.set_node_file(written, fidx);
+	self.write_extras(id, written);
+	self.report.nodes++;
+	self.report.instances++;
+	return written;
+}
+
+fn uint Exporter.instanced_external(&self, ExternalBatch* batch)
+{
+	sz count = batch.members.len();
+	List{Vec3} translations;
+	List{Vec4} rotations;
+	List{Vec3} scales;
+	List{Vec4} colors;
+	translations.init(mem, count);
+	rotations.init(mem, count);
+	scales.init(mem, count);
+	colors.init(mem, count);
+	defer
+	{
+		translations.free();
+		rotations.free();
+		scales.free();
+		colors.free();
+	}
+
+	bool turned  = false;
+	bool resized = false;
+	bool tinted  = false;
+	foreach (member : batch.members)
+	{
+		Node* copy = self.scene.node(member);
+		Vec3 position;
+		Quaternionf rotation;
+		Vec3 scale;
+		decompose(copy.world, &position, &rotation, &scale);
+
+		translations.push(position);
+		rotations.push({ rotation.v[0], rotation.v[1], rotation.v[2], rotation.v[3] });
+		scales.push(scale);
+		colors.push({ copy.color[0], copy.color[1], copy.color[2], copy.color[3] });
+
+		if (rotation.v[0] != 0 || rotation.v[1] != 0 || rotation.v[2] != 0 || rotation.v[3] != 1) turned = true;
+		if (scale.x != 1 || scale.y != 1 || scale.z != 1) resized = true;
+		if (copy.color[0] != 1 || copy.color[1] != 1 || copy.color[2] != 1 || copy.color[3] != 1) tinted = true;
+	}
+
+	gltf::WriteAttribute[4] attributes;
+	usz used = 0;
+	attributes[used++] = { .name = "TRANSLATION", .accessor = self.out.add_vec3(translations.array_view()) };
+	if (turned) attributes[used++] = { .name = "ROTATION", .accessor = self.out.add_vec4(rotations.array_view()) };
+	if (resized) attributes[used++] = { .name = "SCALE", .accessor = self.out.add_vec3(scales.array_view()) };
+	if (tinted) attributes[used++] = { .name = "_COLOR_0", .accessor = self.out.add_vec4(colors.array_view()) };
+
+	String label = external_ref_label(batch.uri);
+	uint fidx    = self.out.add_file(batch.uri, label);
+	uint written = self.out.add_node(label, -1, -1);
+	self.out.set_node_file(written, fidx);
+	self.out.add_instancing(written, attributes[:used]);
+
+	self.report.nodes++;
+	self.report.batches++;
+	self.report.instances += (uint)count;
+	return written;
 }
 
 <*
@@ -1482,7 +1658,14 @@ fn bool Exporter.children_carry(&self, Node* node, String extras)
  into. Nothing is lost by that here — every child ends up in world space too, so
  there is no parent relationship left to preserve or to break.
 *>
-fn void? Exporter.gather(&self, NodeId id, List{ExportBatch}* batches, List{NodeId}* markers)
+fn void? Exporter.gather(
+	&self,
+	NodeId id,
+	List{ExportBatch}* batches,
+	List{NodeId}* markers,
+	List{NodeId}* ext_singles,
+	List{ExternalBatch}* ext_batches
+)
 {
 	Node* node = self.scene.node(id);
 	if (node == null) return;
@@ -1490,6 +1673,31 @@ fn void? Exporter.gather(&self, NodeId id, List{ExportBatch}* batches, List{Node
 	if (node.material == LINE_MATERIAL || !node.visible)
 	{
 		self.report.skipped++;
+		return;
+	}
+
+	ExportExternalRef ext = self.extras == null ? (ExportExternalRef){} : self.extras.external_ref_entry(id);
+	if (ext.uri.len > 0)
+	{
+		// Cover / scatter refs flagged `instanced` batch into one `EXT_mesh_gpu_instancing`
+		// node referencing the external file. Named placements (buildings, props, trees,
+		// fishing spots, stumps) always keep their own node and name.
+		if (ext.instanced)
+		{
+			int idx = external_batch_of(ext_batches, ext.uri);
+			if (idx < 0)
+			{
+				ExternalBatch fresh = { .uri = ext.uri };
+				fresh.members.init(mem, 16);
+				ext_batches.push(fresh);
+				idx = (int)ext_batches.len() - 1;
+			}
+			ext_batches.get_ref((usz)idx).members.push(id);
+		}
+		else
+		{
+			ext_singles.push(id);
+		}
 		return;
 	}
 
@@ -1521,7 +1729,7 @@ fn void? Exporter.gather(&self, NodeId id, List{ExportBatch}* batches, List{Node
 		if (piece || marker || self.has_body(id, node)) markers.push(id);
 	}
 
-	foreach (child : node.children) self.gather(child, batches, markers)!;
+	foreach (child : node.children) self.gather(child, batches, markers, ext_singles, ext_batches)!;
 }
 
 <*
