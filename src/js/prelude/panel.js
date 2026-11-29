@@ -173,7 +173,7 @@ export class UiPanel extends Mesh {
 		if (origin instanceof XrHand) {
 			// A hand that is not there points nowhere, which still ends a hover.
 			const hand = origin;
-			const there = hand.connected;
+			const there = hand.tracked;
 			origin = there ? hand.aim.position : [0, 0, 0];
 			direction = there ? hand.aim.direction : [0, 0, 0];
 			down = there && hand.isDown('trigger');

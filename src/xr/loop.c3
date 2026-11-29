@@ -162,11 +162,12 @@ fn void? run_xr(XrShell shell, XrHost* host, Renderer* renderer, JsRuntime* runt
 		{
 			double seconds = (double)since_ns / 1e9;
 			double n = stats.frames_drawn > 0 ? (double)stats.frames_drawn : 1.0;
-			io::printfn("xr: %.1f fps, cpu %.2f ms, fence wait %.2f ms, gpu %.2f ms (prepare %.2f, shadow %.2f, ao %.2f, prepass %.2f, scene %.2f, post %.2f, present %.2f), hands L:%s R:%s",
+			io::printfn("xr: %.1f fps, cpu %.2f ms, fence wait %.2f ms, gpu %.2f ms (prepare %.2f, shadow %.2f, ao %.2f, prepass %.2f, scene %.2f, post %.2f, present %.2f), hands L:%s%s R:%s%s",
 				stats.frames_drawn / seconds, (double)stats.busy_ns / 1e6 / n, (double)stats.waited_ns / 1e6 / n,
 				stats.gpu_sum.total / n, stats.gpu_sum.prepare / n, stats.gpu_sum.shadow / n, stats.gpu_sum.occlusion / n,
 				stats.gpu_sum.prepass / n, stats.gpu_sum.scene / n, stats.gpu_sum.post / n, stats.gpu_sum.present / n,
-				hand_word(&runtime.hands, Hand.LEFT), hand_word(&runtime.hands, Hand.RIGHT));
+				hand_word(&runtime.hands, Hand.LEFT), hand_pose_note(&runtime.hands, Hand.LEFT),
+				hand_word(&runtime.hands, Hand.RIGHT), hand_pose_note(&runtime.hands, Hand.RIGHT));
 			// The engine part also holds xrWaitSwapchainImage and the submit; the
 			// pacing wait is xrWaitFrame and xrBeginFrame, outside "cpu" above.
 			io::printfn("xr: cpu split: js %.2f ms (solver %.2f), engine %.2f ms, paced %.2f ms; drawn %.0f calls, %.0f copies, %.0fk triangles",
@@ -206,6 +207,12 @@ fn String hand_word(Hands* hands, Hand hand) @local
 	HandReading now = hands.hand[hand.ordinal].now;
 	if (!now.connected) return "-";
 	return now.profile.len > 0 ? now.profile : "?";
+}
+
+fn String hand_pose_note(Hands* hands, Hand hand) @local
+{
+	HandReading now = hands.hand[hand.ordinal].now;
+	return now.connected && now.untracked ? "(no-pose)" : "";
 }
 
 <*

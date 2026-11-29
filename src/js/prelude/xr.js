@@ -76,9 +76,9 @@ class TrackedSpace extends Group {
 		return new Vector3(null, v[0], v[1], v[2]);
 	}
 
-	// Shown while the controller is connected, hidden while it is not.
-	get visible() { return H.xrHand(this._hand).connected; }
-	set visible(_) { throw new Error(`${this._where()}.visible follows whether the controller is connected`); }
+	// Shown while the controller has a valid pose, hidden while it does not.
+	get visible() { return H.xrHand(this._hand).tracked; }
+	set visible(_) { throw new Error(`${this._where()}.visible follows whether the controller is tracked`); }
 }
 
 // One TrackedSpace per hand and space in each scene, made on first use. By
@@ -113,9 +113,13 @@ export class XrHand {
 	// 'left' or 'right'.
 	get handedness() { return HANDS[this._hand]; }
 
-	// Whether the controller is in the hand and tracked. False off a headset,
-	// and while the system menu is open.
+	// Whether the controller is active and delivering buttons/thumbstick. False
+	// off a headset, and while the system menu is open.
 	get connected() { return H.xrHand(this._hand).connected; }
+
+	// Whether this frame's 6DoF pose is valid. Can drop while the controller
+	// rests out of camera view even as `connected`, buttons and thumbstick stay live.
+	get tracked() { return H.xrHand(this._hand).tracked; }
 
 	// How far the trigger and the grip button are pulled, 0 to 1.
 	get trigger() { return H.xrHand(this._hand).trigger; }

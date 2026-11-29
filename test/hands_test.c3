@@ -202,3 +202,45 @@ fn void an_unmeasured_hand_works_out_its_motion() @test
 	motion = hands.hand[three::Hand.RIGHT.ordinal].world_motion[three::HandSpace.GRIP.ordinal];
 	test::@check(motion.linear.length() == 0 && motion.angular.length() == 0, "a hand that left is still");
 }
+
+fn void an_untracked_hand_keeps_buttons_stick_and_last_pose() @test
+{
+	three::Scene scene;
+	scene.init();
+	defer scene.free();
+	three::NodeId grip = scene.add_group(name: "grip");
+	test::@check(scene.track_hand(grip, three::Hand.LEFT, three::HandSpace.GRIP));
+
+	three::Hands hands;
+	three::HandsReading tracked;
+	tracked.hand[three::Hand.LEFT.ordinal] = {
+		.connected = true,
+		.pose = { { .position = { -0.2, 0.9, -0.3 }, .rotation = { 0, 0, 0, 1 } }, { .rotation = { 0, 0, 0, 1 } } },
+	};
+	hands.step(tracked, 1.0f / 72.0f);
+	hands.to_world({ 0, 0, 0 }, 0);
+	scene.update_tracked(&hands);
+	test::@check(scene.node(grip).visible, "tracked hand shows its grip node");
+
+	// Lose 6DoF optical pose while the controller stays connected with stick + button input.
+	three::HandsReading untracked;
+	untracked.hand[three::Hand.LEFT.ordinal] = {
+		.connected = true,
+		.untracked = true,
+		.stick = { 0.5f, 0.8f },
+		.buttons = three::HandButton.Y.bit(),
+	};
+	hands.step(untracked, 1.0f / 72.0f);
+	hands.to_world({ 0, 0, 0 }, 0);
+	scene.update_tracked(&hands);
+
+	three::HandState* left = &hands.hand[three::Hand.LEFT.ordinal];
+	test::@check(left.now.connected, "untracked controller is still connected");
+	test::@check(!left.now.tracked(), "untracked controller reports tracked=false");
+	test::eq(left.pressed, three::HandButton.Y.bit());
+	test::@check(math::abs(left.now.stick.x - 0.5f) < 1e-5f && math::abs(left.now.stick.y - 0.8f) < 1e-5f,
+		"stick input still arrives while pose is untracked");
+	test::@check(close(left.world[three::HandSpace.GRIP.ordinal].position, { -0.2, 0.9, -0.3 }),
+		"last known pose is preserved instead of snapping to origin");
+	test::@check(!scene.node(grip).visible, "grip node hides while optical tracking is lost");
+}

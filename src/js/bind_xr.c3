@@ -43,6 +43,7 @@ fn void? JsRuntime.bind_xr_verbs(&self, js::Value host)
 struct HandView
 {
 	bool connected;
+	bool tracked;
 	float trigger;
 	float squeeze;
 	float stick_x;
@@ -72,6 +73,7 @@ fn HandView js_xr_hand(JsRuntime* self, int hand)
 	HandState* state = &self.hands.hand[hand];
 	return {
 		.connected = state.now.connected,
+		.tracked = state.now.tracked(),
 		.trigger = state.now.trigger,
 		.squeeze = state.now.squeeze,
 		.stick_x = state.now.stick.x,

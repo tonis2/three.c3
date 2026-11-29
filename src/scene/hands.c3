@@ -81,6 +81,10 @@ struct HandMotion
 struct HandReading
 {
 	bool connected;
+	// True while the controller is connected (buttons and stick still read)
+	// but the runtime has no valid 6DoF pose for it right now. Default false so
+	// emulated, synthetic and test readings stay tracked when connected.
+	bool untracked;
 	// By `HandSpace`.
 	HandPose[2] pose;
 	// By `HandSpace`, when the runtime measured it; see `measured`.
@@ -166,6 +170,8 @@ struct Hands
 	HandPose head_world;
 }
 
+fn bool HandReading.tracked(self) => self.connected && !self.untracked;
+
 fn char HandButton.bit(self) => (char)(1 << self.ordinal);
 
 fn HandReading SyntheticHand.merge(&self, HandReading real)
@@ -177,14 +183,20 @@ fn HandReading SyntheticHand.merge(&self, HandReading real)
 	out.trigger = max(out.trigger, self.trigger);
 	out.squeeze = max(out.squeeze, self.squeeze);
 	if (self.tilted) out.stick = self.stick;
-	if (self.placed) out.pose = self.pose;
+	if (self.placed)
+	{
+		out.pose = self.pose;
+		out.untracked = false;
+	}
 	if (out.profile.len == 0) out.profile = "synthetic";
 	return out;
 }
 
 <*
  Takes one frame's reading: the synthetic hands folded in, then the edges and
- the motion. A hand that disconnects lets go of everything it held.
+ the motion. A hand that disconnects lets go of everything it held; one that
+ only lost its 6DoF pose keeps its last pose and keeps delivering buttons and
+ the thumbstick.
 
  @param dt : "Wall seconds since the last reading; 0 works out no motion"
 *>
@@ -195,6 +207,7 @@ fn void Hands.step(&self, HandsReading reading, float dt = 0)
 	foreach (i, &state : self.hand)
 	{
 		HandReading now = self.synthetic[i].merge(reading.hand[i]);
+		if (now.connected && now.untracked) now.pose = state.now.pose;
 		state.track_motion(now, dt);
 		char before = state.down;
 		char down = 0;
@@ -218,7 +231,7 @@ fn void Hands.step(&self, HandsReading reading, float dt = 0)
 *>
 fn void HandState.track_motion(&self, HandReading now, float dt)
 {
-	if (!now.connected)
+	if (!now.tracked())
 	{
 		self.motion = { };
 		return;
@@ -228,8 +241,8 @@ fn void HandState.track_motion(&self, HandReading now, float dt)
 		self.motion = now.motion;
 		return;
 	}
-	// A hand just arrived has nothing to differ from.
-	if (!self.now.connected || dt <= 0)
+	// A hand just arrived or just regained tracking has nothing to differ from.
+	if (!self.now.tracked() || dt <= 0)
 	{
 		self.motion = { };
 		return;
@@ -406,9 +419,9 @@ fn void Scene.update_tracked(&self, Hands* hands)
 			continue;
 		}
 		HandState* state = &hands.hand[entry.hand.ordinal];
-		bool connected = state.now.connected;
-		if (entry.shown_with_hand && node.visible != connected) self.set_visible(entry.node, connected);
-		if (!connected || self.physics.owns_transform(entry.node)) continue;
+		bool tracked = state.now.tracked();
+		if (entry.shown_with_hand && node.visible != tracked) self.set_visible(entry.node, tracked);
+		if (!tracked || self.physics.owns_transform(entry.node)) continue;
 		HandPose pose = state.world[entry.space.ordinal];
 		node.position = pose.position;
 		node.rotation = pose.rotation;

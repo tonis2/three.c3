@@ -219,48 +219,56 @@ fn void XrInput.read(&self, xr::Session session, xr::Space base, xr::Time time, 
 	{
 		xr::Path sub = self.hands[i];
 		bool left = i == Hand.LEFT.ordinal;
-		hand.trigger = self.float_state(session, TRIGGER, sub);
-		hand.squeeze = self.float_state(session, SQUEEZE, sub);
-		hand.stick = self.stick_state(session, sub);
+		bool connected = false;
+		hand.trigger = self.float_state(session, TRIGGER, sub, &connected);
+		hand.squeeze = self.float_state(session, SQUEEZE, sub, &connected);
+		hand.stick = self.stick_state(session, sub, &connected);
 		char buttons;
-		if (self.bool_state(session, STICK_CLICK, sub)) buttons |= HandButton.STICK.bit();
-		if (self.bool_state(session, PRIMARY, sub)) buttons |= (left ? HandButton.X : HandButton.A).bit();
-		if (self.bool_state(session, SECONDARY, sub)) buttons |= (left ? HandButton.Y : HandButton.B).bit();
-		if (self.bool_state(session, MENU, sub)) buttons |= HandButton.MENU.bit();
+		if (self.bool_state(session, STICK_CLICK, sub, &connected)) buttons |= HandButton.STICK.bit();
+		if (self.bool_state(session, PRIMARY, sub, &connected)) buttons |= (left ? HandButton.X : HandButton.A).bit();
+		if (self.bool_state(session, SECONDARY, sub, &connected)) buttons |= (left ? HandButton.Y : HandButton.B).bit();
+		if (self.bool_state(session, MENU, sub, &connected)) buttons |= HandButton.MENU.bit();
 		hand.buttons = buttons;
 
 		Located grip = locate(self.grip_spaces[i], base, time);
 		Located aim = locate(self.aim_spaces[i], base, time);
 		if (!aim.tracked) aim = grip;
+		if (!grip.tracked && aim.tracked) grip = aim;
+		bool pose_tracked = grip.tracked || aim.tracked;
+		connected |= self.pose_active(session, sub);
 		hand.pose = { grip.pose, aim.pose };
 		hand.motion = { grip.motion, aim.motion };
-		hand.measured = grip.measured && aim.measured;
-		hand.connected = grip.tracked && self.pose_active(session, sub);
+		hand.measured = pose_tracked && grip.measured && aim.measured;
+		hand.connected = connected;
+		hand.untracked = !pose_tracked;
 		hand.profile = self.profiles[i].name;
 	}
 }
 
-fn float XrInput.float_state(&self, xr::Session session, XrAct act, xr::Path sub)
+fn float XrInput.float_state(&self, xr::Session session, XrAct act, xr::Path sub, bool* active)
 {
 	xr::ActionStateGetInfo info = { .type = xr::TYPE_ACTION_STATE_GET_INFO, .action = self.actions[act.ordinal], .subaction_path = sub };
 	xr::ActionStateFloat state = { .type = xr::TYPE_ACTION_STATE_FLOAT };
 	if (xr::cmd.get_action_state_float(session, &info, &state) < 0 || state.is_active == 0) return 0;
+	*active = true;
 	return state.current_state;
 }
 
-fn bool XrInput.bool_state(&self, xr::Session session, XrAct act, xr::Path sub)
+fn bool XrInput.bool_state(&self, xr::Session session, XrAct act, xr::Path sub, bool* active)
 {
 	xr::ActionStateGetInfo info = { .type = xr::TYPE_ACTION_STATE_GET_INFO, .action = self.actions[act.ordinal], .subaction_path = sub };
 	xr::ActionStateBoolean state = { .type = xr::TYPE_ACTION_STATE_BOOLEAN };
 	if (xr::cmd.get_action_state_boolean(session, &info, &state) < 0 || state.is_active == 0) return false;
+	*active = true;
 	return state.current_state != 0;
 }
 
-fn float[<2>] XrInput.stick_state(&self, xr::Session session, xr::Path sub)
+fn float[<2>] XrInput.stick_state(&self, xr::Session session, xr::Path sub, bool* active)
 {
 	xr::ActionStateGetInfo info = { .type = xr::TYPE_ACTION_STATE_GET_INFO, .action = self.actions[XrAct.STICK.ordinal], .subaction_path = sub };
 	xr::ActionStateVector2f state = { .type = xr::TYPE_ACTION_STATE_VECTOR2F };
 	if (xr::cmd.get_action_state_vector2f(session, &info, &state) < 0 || state.is_active == 0) return { 0, 0 };
+	*active = true;
 	return { state.current_state.x, state.current_state.y };
 }
 
