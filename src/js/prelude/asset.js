@@ -1759,7 +1759,7 @@ export class Asset {
 			d.repeat.join(','), d.offset.join(','),
 		].join('|');
 		const hit = cache.get(key);
-		if (hit) return hit;
+		if (hit && hit.alive) return hit;
 
 		const built = new MeshLambertMaterial({
 			transparent,
@@ -1862,12 +1862,15 @@ export class Asset {
 		const key = `layers|${look.alphaTest}|${d.emissive.join(',')}|${d.emissiveIntensity}`
 			+ `|${d.repeat.join(',')}|${d.offset.join(',')}|${stackSignature(options)}`;
 		if (cache.has(key)) {
-			// Built already, off another mesh wearing the same glTF material. The
-			// handles this read produced are a second set over the same images and
-			// nothing is going to hold them, so they go back now — `ref.layers` says
-			// every read holds new references, and this is the caller obeying it.
-			for (const texture of stackTextures(stack)) texture.dispose();
-			return cache.get(key);
+			const hit = cache.get(key);
+			if (hit === null || hit.alive) {
+				// Built already, off another mesh wearing the same glTF material. The
+				// handles this read produced are a second set over the same images and
+				// nothing is going to hold them, so they go back now — `ref.layers` says
+				// every read holds new references, and this is the caller obeying it.
+				for (const texture of stackTextures(stack)) texture.dispose();
+				return hit;
+			}
 		}
 
 		let built = null;
