@@ -1552,7 +1552,7 @@ export class Asset {
 		// Kept per owning asset handle (shared across every region referencing the
 		// same external pack), so every `instantiate` and `node()` shares materials
 		// and `scene.export` / GPU instancing can batch copies cleanly.
-		const matCaches = opt.materials ? (Asset._sharedMaterials ??= new Map()) : null;
+		const matCaches = opt.materials ? (Asset._sharedMaterials ??= new WeakMap()) : null;
 		const cacheFor = (assetHandle) => {
 			let c = matCaches.get(assetHandle);
 			if (!c) { c = new Map(); matCaches.set(assetHandle, c); }
