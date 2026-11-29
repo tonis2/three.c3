@@ -149,7 +149,11 @@ struct FrameKeys
 *>
 fn FrameKeys FrameKeys.without(self, KeyBits taken)
 {
-	return { .down = self.down.without(taken), .fired_down = self.fired_down.without(taken), .fired_up = self.fired_up.without(taken) };
+	return {
+		.down = self.down.without(taken),
+		.fired_down = self.fired_down.without(taken),
+		.fired_up = self.fired_up.without(taken)
+	};
 }
 
 <*
@@ -342,7 +346,7 @@ fn FrameKeys read_events(c3w::EventMap events, c3w::Event[] log = { })
 		if (held) keys.down.set(key);
 	};
 
-	foreach (c3w::Event event : log)
+	foreach (event : log)
 	{
 		switch (event.type)
 		{
@@ -495,7 +499,7 @@ const KeyName[*] KEY_NAMES = {
  hundred byte comparisons inside a call that has already crossed the JavaScript
  boundary.
 
- @return ? NO_SUCH_KEY : `No row has that name. The caller says so out loud — a key that is silently never down is a control that silently does nothing.`
+ @return? NO_SUCH_KEY : `No row has that name. The caller says so out loud — a key that is silently never down is a control that silently does nothing.`
 *>
 fn KeyName? find_key(String name)
 {
@@ -594,7 +598,7 @@ struct Cursor
 	// The wheel, accumulated over the frame's `getEvent` and positive *away* from
 	// the user. Not a position and not in pixels: it is notches, or fractions of
 	// one from a trackpad.
-	// 
+	//
 	// The browser's `deltaY` has the opposite sign. This is `c3w`'s convention and
 	// the one the camera's zoom is already written against; flipping it here would
 	// leave two conventions in one process.
@@ -712,12 +716,11 @@ fn Cursor WindowView.cursor(
 		.raw_dy = -(raw[1] * self.scale / (float)self.height) * (float)self.image_height,
 		.locked = locked,
 		.x = across
-			* (float)self
-				.image_width, // The one flip, and the only place it happens. `screen_ray` counts rows
-				// from the top because that is how an image is stored and how every window
-				// but Cocoa's reports a cursor; `c3w` normalises all of them to Cocoa's.
-				// Getting it backwards is invisible at the centre of the window and wrong
-				// everywhere else.
+			* (float)self.image_width, // The one flip, and the only place it happens. `screen_ray` counts rows
+			// from the top because that is how an image is stored and how every window
+			// but Cocoa's reports a cursor; `c3w` normalises all of them to Cocoa's.
+			// Getting it backwards is invisible at the centre of the window and wrong
+			// everywhere else.
 		.y = (1.0f - up) * (float)self.image_height,
 	};
 }
@@ -739,13 +742,13 @@ struct MouseState
 
 	// How far the cursor travelled since the previous frame, in the same image
 	// pixels `x` and `y` are in.
-	// 
+	//
 	// This is what a look is made of, and it is not the same question as where the
 	// cursor is: a script turning a character by the mouse wants the movement, and
 	// differencing `x` across frames in JavaScript would answer it with the frame
 	// *before* the one being drawn, because a script only ever sees the position
 	// at the moment it asked.
-	// 
+	//
 	// It keeps reporting while the cursor is outside the window, because the window
 	// goes on saying where it is and a hand that has left the frame is still
 	// moving. Past the *screen* the cursor stops and a difference of positions
@@ -870,7 +873,7 @@ fn MouseState MouseTracker.step(&self, Cursor cursor, double now_ms)
 	// frame it is recentred. The platform's own delta is the answer then, and it
 	// is the only reading that keeps counting once the cursor has run out of
 	// screen.
-	// 
+	//
 	// The position keeps being tracked either way, so releasing the lock does not
 	// produce a jump from wherever the cursor was left.
 	if (cursor.locked)
@@ -919,12 +922,12 @@ fn Cursor Cursor.behind_ui(&self, bool taken)
 {
 	if (!taken) return *self;
 
-	Cursor out   = *self;
-	out.inside   = false;
-	out.down     = false;
-	out.right    = false;
-	out.middle   = false;
-	out.scroll   = 0;
+	Cursor out = *self;
+	out.inside = false;
+	out.down = false;
+	out.right = false;
+	out.middle = false;
+	out.scroll = 0;
 	out.scroll_x = 0;
 	return out;
 }
