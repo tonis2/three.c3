@@ -112,47 +112,14 @@ fn void the_swapchain_survives_awkward_sizes_minimise_and_restore() @test
 	for (int i = 0; i < 12; i++)
 	{
 		window.set_size(700 + i * 12, 450 + i * 8);
-		window.getEvent();
+		window.poll();
 		three::want_surface(&renderer, &window);
 		if (renderer.frame()!!) presented++;
 	}
 	test::@check(presented >= 6, "live resizing starved presentation: only %d of 12 frames", presented);
 
 	$if env::LINUX:
-		if (window.src.backend == c3w::BackendType.WAYLAND)
-		{
-			c3w::WaylandWindow* backend = (c3w::WaylandWindow*)window.src.backend_data;
-			if (backend.viewport != null)
-			{
-				pump(&renderer, &window, 3);
-				vk::SwapchainKHR original = renderer.viewer.handle;
-				vk::Image target = renderer.target.color;
-				uint[2] flags = { 4, 3 }; // activated, resizing
-				c3w::WLArray states = { .size = 8, .data = &flags };
-				// Feed the same toplevel events as a border drag, without automating
-				// the desktop pointer. Rendering must reuse both GPU allocations.
-				for (int i = 0; i < 12; i++)
-				{
-					c3w::topSurfaceConfigure(backend, backend.top_level, 900 + i * 8, 600 + i * 4, &states);
-					window.refresh_size();
-					three::want_surface(&renderer, &window);
-					renderer.frame()!!;
-					test::@check(renderer.viewer.handle == original, "corner drag rebuilt the swapchain");
-					test::@check(renderer.target.color == target, "corner drag rebuilt the render target");
-				}
-				// A release with "you choose" dimensions still uses the last drag size.
-				c3w::topSurfaceConfigure(backend, backend.top_level, 0, 0, null);
-				window.refresh_size();
-				three::want_surface(&renderer, &window);
-				renderer.frame()!!;
-				test::@check(renderer.viewer.extent.width == (uint)(988 * backend.buffer_scale),
-					"release did not apply the final width");
-				test::@check(renderer.viewer.extent.height == (uint)(644 * backend.buffer_scale),
-					"release did not apply the final height");
-				io::printn("  (Wayland corner drag: 12 updates, no swapchain or target replacements; final size applied)");
-			}
-			else { io::printn("  (corner preview skipped: compositor has no wp_viewporter)"); }
-		}
+		check_wayland_corner_drag(&renderer, &window);
 	$endif
 
 	// Minimised, the surface reports a zero extent and there is nothing to
@@ -186,12 +153,53 @@ fn void the_swapchain_survives_awkward_sizes_minimise_and_restore() @test
 	}
 }
 
-fn void pump(three::Renderer* renderer, c3w::Window* window, uint frames) @local
+fn void pump(three::Renderer* renderer, c3w::Window* window, uint frames) @private
 {
 	for (uint i = 0; i < frames; i++)
 	{
-		window.getEvent();
+		window.poll();
 		three::want_surface(renderer, window);
 		renderer.frame()!!;
 	}
+}
+
+module three_tests::resize @feat(LINUX);
+import three, vk, c3w, c3w::wayland, std::core::test, std::io;
+
+fn void check_wayland_corner_drag(three::Renderer* renderer, c3w::Window* window) @private
+{
+	if (window.backend() != c3w::BackendType.WAYLAND) return;
+	wayland::WaylandWindow* backend = (wayland::WaylandWindow*)window.platform.backend.ptr;
+	if (backend.viewport == null)
+	{
+		io::printn("  (corner preview skipped: compositor has no wp_viewporter)");
+		return;
+	}
+
+	pump(renderer, window, 3);
+	vk::SwapchainKHR original = renderer.viewer.handle;
+	vk::Image target = renderer.target.color;
+	uint[2] flags = { 4, 3 }; // activated, resizing
+	wayland::WlArray states = { .size = 8, .data = &flags };
+	// Feed the same toplevel events as a border drag, without automating
+	// the desktop pointer. Rendering must reuse both GPU allocations.
+	for (int i = 0; i < 12; i++)
+	{
+		wayland::on_toplevel_configure(backend, backend.top_level, 900 + i * 8, 600 + i * 4, &states);
+		window.refresh_size();
+		three::want_surface(renderer, window);
+		renderer.frame()!!;
+		test::@check(renderer.viewer.handle == original, "corner drag rebuilt the swapchain");
+		test::@check(renderer.target.color == target, "corner drag rebuilt the render target");
+	}
+	// A release with "you choose" dimensions still uses the last drag size.
+	wayland::on_toplevel_configure(backend, backend.top_level, 0, 0, null);
+	window.refresh_size();
+	three::want_surface(renderer, window);
+	renderer.frame()!!;
+	test::@check(renderer.viewer.extent.width == (uint)(988 * backend.buffer_scale),
+		"release did not apply the final width");
+	test::@check(renderer.viewer.extent.height == (uint)(644 * backend.buffer_scale),
+		"release did not apply the final height");
+	io::printn("  (Wayland corner drag: 12 updates, no swapchain or target replacements; final size applied)");
 }

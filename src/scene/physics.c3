@@ -863,7 +863,7 @@ fn void Physics.set_gravity(&self, Vec3 gravity)
 <*
  Whether the solver still has something to move.
 
- THE FRAME LOOP SLEEPS. `main.c3` parks in `getEvent(wait: true)` whenever the
+ THE FRAME LOOP SLEEPS. `main.c3` parks in `poll(wait: true)` whenever the
  last frame is still on screen and nothing is known to want another one, which is
  what keeps an idle window off the CPU. Every term of that condition is something
  that would be lost by sleeping through it, and a falling body is one of them: a

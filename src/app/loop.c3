@@ -48,7 +48,7 @@ import mcp;
 *>
 fn void want_surface(Renderer* renderer, c3w::Window* window)
 {
-	float scale = window.get_scale();
+	float scale = window.scale();
 	if (scale <= 0.0f) scale = 1.0f;
 	renderer.want_surface((uint)(window.width * scale), (uint)(window.height * scale));
 }
@@ -105,7 +105,7 @@ fn bool ask_hover(Renderer* renderer, Hover* hover, Cursor cursor, bool dragging
  is in device pixels, which on a retina display is twice as many. Handing the raw
  extent to `Controls.apply` would halve the pan speed on exactly the machines
  this is developed on, and it would look like a taste problem rather than a units
- bug. `get_scale` is the ratio, and the same number `c3w` sets the Metal layer's
+ bug. `scale` is the ratio, and the same number `c3w` sets the Metal layer's
  `contentsScale` to.
 
  The extent is read rather than the window's own size because the frame loop
@@ -126,7 +126,7 @@ fn bool drive_camera(
 	Renderer* renderer,
 	c3w::Window* window,
 	Controls* controls,
-	c3w::EventMap events,
+	c3w::KeyState events,
 	float[<2>] at,
 	float dt_ms,
 	float scroll = 0
@@ -144,7 +144,7 @@ fn bool drive_camera(
 		.scroll = scroll,
 	};
 
-	float scale  = window.get_scale();
+	float scale  = window.scale();
 	// Zero while minimised, and negative never — but the division is guarded rather
 	// than assumed, because the fallback is "pan does nothing this frame" and the
 	// alternative is an infinity in the camera target.
@@ -282,7 +282,7 @@ fn WindowFrame drive_window(
 {
 	if (window.should_close()) return { .closed = true };
 
-	c3w::EventMap events = window.getEvent(wait: quiet);
+	c3w::KeyState events = window.poll(wait: quiet);
 	// Only while diagnosing. Escape is the key a game binds to its pause menu, and
 	// a key that closes the process out from under that menu is the engine reaching
 	// past the game to the player. `three.quit()` is how a game closes itself, and
@@ -298,8 +298,8 @@ fn WindowFrame drive_window(
 	// Read once and handed to everything: the camera wants a delta in points and
 	// the click wants a position in image pixels, and two readings of the same
 	// instant are two chances for them to disagree.
-	float[<2>] at = window.getMousePos();
-	float scroll  = window.get_scroll();
+	float[<2>] at = window.mouse_pos();
+	float scroll  = window.scroll();
 	Cursor cursor = window_view(renderer, window)
 		.cursor(
 			at,
@@ -308,13 +308,13 @@ fn WindowFrame drive_window(
 			middle: events.is_pressed(MIDDLE_MOUSE),
 			scroll: scroll,
 			scroll_x: window
-				.get_scroll_x(), // The platform's own movement, and whether it is the reading that
+				.scroll_x(), // The platform's own movement, and whether it is the reading that
 				// counts this frame — `three.input.pointerLock`. Asked of the window
 				// rather than of the runtime, because the runtime records what a
 				// script *wanted* and only the window knows whether the platform
 				// gave it.
-			raw: window.getMouseDelta(),
-			locked: window.pointerLocked()
+			raw: window.mouse_delta(),
+			locked: window.pointer_locked()
 		);
 
 	// What a script is holding, folded in before anything reads the pointer — so
@@ -336,7 +336,7 @@ fn WindowFrame drive_window(
 	// The queue as well as the latch: a key pressed and released between two
 	// frames is in one and not the other.
 	FrameKeys keys = read_events(events, window.events());
-	String typed   = window.get_text();
+	String typed   = window.text();
 
 	// First, and this is the whole of the arbitration: nothing else can answer
 	// "is the pointer over a widget" until cui has hit-tested this frame.
@@ -396,7 +396,7 @@ fn WindowFrame drive_window(
 		.camera_moved = moved,
 		.cursor = cursor,
 		// Sampled here rather than at the tick, because this is where the events
-		// are: `getEvent` clears the typed text on its next call, and the edges are
+		// are: `poll` clears the typed text on its next call, and the edges are
 		// a difference against what the *previous* call saw.
 		// 
 		// The clock is this iteration's own, and not the tick's. A click is timed
@@ -429,7 +429,7 @@ fn WindowView window_view(Renderer* renderer, c3w::Window* window)
 	return {
 		.width = renderer.viewer.extent.width,
 		.height = renderer.viewer.extent.height,
-		.scale = window.get_scale(),
+		.scale = window.scale(),
 		.image_width = renderer.target.extent.width,
 		.image_height = renderer.target.extent.height,
 	};
@@ -506,7 +506,7 @@ fn void? live(
 
 	mcp::Listener listener;
 	// The wake is what lets the window sleep. Without it an idle loop parked in
-	// `getEvent(wait: true)` would go on sleeping through every request, and the
+	// `poll(wait: true)` would go on sleeping through every request, and the
 	// whole tool surface would answer only when somebody moved the mouse.
 	// `Window.wake` posts an application-defined event from the listener's own
 	// thread, which is the one thing a foreign thread is allowed to do to a Cocoa

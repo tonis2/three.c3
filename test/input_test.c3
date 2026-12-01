@@ -330,8 +330,8 @@ fn void the_typed_text_reaches_the_script() @test
 <*
  The text is copied, not borrowed.
 
- `Window.get_text` hands back a view into a buffer the window clears on its very
- next `getEvent` — so a borrowed string would answer with whatever has been typed
+ `Window.text` hands back a view into a buffer the window clears on its very
+ next `poll` — so a borrowed string would answer with whatever has been typed
  since, and the same question would have a different answer depending on when it
  was asked. The buffer below is rewritten between the tick and the read for
  exactly that reason: it is what the window does.
@@ -751,7 +751,7 @@ fn void the_cursor_is_flipped_because_the_window_counts_up() @test
 <*
  A retina window maps by fraction, not by the backing scale.
 
- The tempting version multiplies the pointer by `get_scale()` — which is what
+ The tempting version multiplies the pointer by `scale()` — which is what
  `drive_camera` does, correctly, for a *delta* — and it is wrong here by exactly
  the scale: the centre of this window would come back as 800, off the right edge
  of an 800-pixel image. The picture is the target stretched onto the swapchain,
@@ -787,7 +787,7 @@ fn void a_resized_window_still_maps_onto_the_image() @test
 <*
  The window answers where the cursor is even when it is somewhere else.
 
- `getMousePos` is window-relative and unclamped, so a cursor on the desktop
+ `mouse_pos` is window-relative and unclamped, so a cursor on the desktop
  reports a negative column or one past the edge. Nothing downstream would notice
  — `pick` would happily raycast through a pixel that does not exist — so it is
  caught at the conversion, which is the only place that knows how big the window
@@ -1054,12 +1054,12 @@ fn void the_queue_does_not_re_press_a_held_key() @test
 *>
 fn void the_window_queue_becomes_the_frames_edges() @test
 {
-	c3w::EventMap latch;
+	c3w::KeyState latch;
 	c3w::Event[3] log = {
-		{ .type = c3w::EventType.KEY_PRESSED, .value = c3w::EventKey.W },
-		{ .type = c3w::EventType.KEY_RELEASED, .value = c3w::EventKey.W },
+		{ .type = c3w::EventType.KEY_PRESSED, .key = c3w::EventKey.W },
+		{ .type = c3w::EventType.KEY_RELEASED, .key = c3w::EventKey.W },
 		// A button in the same queue, which is not a key and must not become one.
-		{ .type = c3w::EventType.MOUSE_PRESSED, .value = c3w::EventKey.LEFT_MOUSE },
+		{ .type = c3w::EventType.MOUSE_PRESSED, .key = c3w::EventKey.LEFT_MOUSE },
 	};
 
 	three::FrameKeys keys = three::read_events(latch, log[..]);
@@ -1078,10 +1078,9 @@ fn void the_window_queue_becomes_the_frames_edges() @test
 *>
 fn void the_latch_and_the_queue_answer_different_questions() @test
 {
-	c3w::EventMap latch;
+	c3w::KeyState latch;
 	latch.set(c3w::EventKey.A, true);
 	latch.set(c3w::EventKey.B, false);
-	defer latch.free();
 
 	three::FrameKeys keys = three::read_events(latch);
 
@@ -2325,7 +2324,7 @@ fn void all_three_buttons_are_reported() @test
 <*
  The wheel belongs to the frame it turned on and to no other.
 
- `c3w` zeroes the accumulator at the top of every `getEvent`, so a frame's
+ `c3w` zeroes the accumulator at the top of every `poll`, so a frame's
  scroll is that frame's alone; a script reading it a frame late reads zero,
  which is the honest answer rather than a stale one.
 *>

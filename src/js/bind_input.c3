@@ -127,7 +127,7 @@ fn void? JsRuntime.bind_input_verbs(&self, js::Value host)
 <*
  Takes the frame's keyboard, and keeps the typed text rather than borrowing it.
 
- `InputState.text` points into the window's own buffer, which the next `getEvent`
+ `InputState.text` points into the window's own buffer, which the next `poll`
  clears — so a script reading `three.input.text` between frames would be reading
  whatever the window has accumulated since. Copying is a few bytes a frame and
  makes the value mean one thing.
@@ -675,7 +675,7 @@ fn void? js_on_click(JsRuntime* self, js::Value f)
  script that needs a look either way reads this back after setting it and falls
  back to a drag-look when it comes back false.
 *>
-fn bool js_pointer_lock_get(JsRuntime* self) => self.window != null && self.window.pointerLocked();
+fn bool js_pointer_lock_get(JsRuntime* self) => self.window != null && self.window.pointer_locked();
 
 <*
  `pointerLockSet(on)` — ask for the pointer, and answer with whether it was
@@ -690,8 +690,8 @@ fn bool js_pointer_lock_get(JsRuntime* self) => self.window != null && self.wind
 fn bool js_pointer_lock_set(JsRuntime* self, bool on)
 {
 	if (self.window == null) return false;
-	self.window.setPointerLock(on);
-	return self.window.pointerLocked();
+	self.window.set_pointer_lock(on);
+	return self.window.pointer_locked();
 }
 
 // ============================================================================
@@ -745,7 +745,7 @@ fn WindowSize js_window_size(JsRuntime* self)
 	return {
 		.width = self.renderer.viewer.extent.width,
 		.height = self.renderer.viewer.extent.height,
-		.scale = self.window.get_scale(),
+		.scale = self.window.scale(),
 	};
 }
 
@@ -790,7 +790,7 @@ fn bool? js_window_resize(JsRuntime* self, int width, int height)
 
 	if (self.window == null) return false;
 
-	float scale = self.window.get_scale();
+	float scale = self.window.scale();
 	if (scale <= 0.0f) scale = 1.0f;
 	int points_wide = (int)((float)width / scale);
 	int points_high = (int)((float)height / scale);
@@ -897,7 +897,7 @@ fn bool? js_window_title_set(JsRuntime* self, String wanted)
 fn String js_clipboard_read(JsRuntime* self)
 {
 	if (self.window == null) return self.headless_clipboard.str_view();
-	return self.window.get_clipboard(tmem);
+	return self.window.clipboard(tmem);
 }
 
 <*

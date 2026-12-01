@@ -847,7 +847,7 @@ fn void a_pressurised_soft_body_falls_untouched_without_crashing() @test
 <*
  A falling body is a reason to keep drawing.
 
- `main.c3` parks the window in `getEvent(wait: true)` whenever the last frame is
+ `main.c3` parks the window in `poll(wait: true)` whenever the last frame is
  still on screen and nothing is known to want another one. `is_animating` covers
  a callback, a handler and a playing clip — and a scene with physics and no
  `setAnimationLoop` is none of those, so the sleep condition was true while the

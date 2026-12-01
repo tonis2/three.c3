@@ -5,7 +5,7 @@
 
  No GPU, no window and no scene: `Controls.apply` takes six numbers and moves a
  `Camera`, which is the whole reason `PointerState` exists as a struct instead
- of a `c3w::EventMap`. Everything here runs in microseconds.
+ of a `c3w::KeyState`. Everything here runs in microseconds.
 
  **Assert on where the picture went, not on the fields that moved it.** A sign
  flip in orbit or pan is not a crash, not a warning and not a validation

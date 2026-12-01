@@ -329,29 +329,25 @@ fn InputState InputTracker.step(&self, FrameKeys keys, String text = "", Cursor 
 }
 
 <*
- The window's latched map and its event queue, as bits.
-
- Iterating the map rather than asking it about all 124 keys: it only holds keys
- that have ever been seen, which on a real keyboard is a handful. The queue is
- shorter still — one frame of transitions, and an idle frame has none.
+ The window's latched keys and its event queue, as bits.
 
  @param log : `What c3w drained this frame. Empty is a perfectly good answer and means "the latch is all there is".`
 *>
-fn FrameKeys read_events(c3w::EventMap events, c3w::Event[] log = { })
+fn FrameKeys read_events(c3w::KeyState events, c3w::Event[] log = { })
 {
 	FrameKeys keys;
 
-	events.@each(; c3w::EventKey key, bool held)
+	events.@each(; c3w::EventKey key)
 	{
-		if (held) keys.down.set(key);
+		keys.down.set(key);
 	};
 
 	foreach (event : log)
 	{
 		switch (event.type)
 		{
-			case KEY_PRESSED: keys.fired_down.set(event.value);
-			case KEY_RELEASED: keys.fired_up.set(event.value);
+			case KEY_PRESSED: keys.fired_down.set(event.key);
+			case KEY_RELEASED: keys.fired_up.set(event.key);
 			// The queue carries the mouse buttons too. They are not keys and
 			// `MouseTracker` has the latch it needs, so they are skipped here
 			// rather than turned into keyboard edges nobody asked for.
@@ -595,7 +591,7 @@ struct Cursor
 	bool right;
 	bool middle;
 
-	// The wheel, accumulated over the frame's `getEvent` and positive *away* from
+	// The wheel, accumulated over the frame's `poll` and positive *away* from
 	// the user. Not a position and not in pixels: it is notches, or fractions of
 	// one from a trackpad.
 	//
@@ -1038,7 +1034,7 @@ fn void SyntheticPointer.hold(&self, uint which, bool down)
 
  Added rather than assigned: two turns between two frames are one frame's worth
  of scrolling, which is exactly what the window's own accumulation over
- `getEvent` means.
+ `poll` means.
 *>
 fn void SyntheticPointer.turn(&self, float dy, float dx)
 {

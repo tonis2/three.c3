@@ -3799,7 +3799,7 @@ fn void UiLayer.use_window(&self, c3w::Window* window)
 	self.clipboard = { .read = &window_clipboard_read, .write = &window_clipboard_write, .user = window };
 }
 
-fn String window_clipboard_read(void* window, std::core::mem::alloc::Allocator alloc) @local => ((c3w::Window*)window).get_clipboard(alloc);
+fn String window_clipboard_read(void* window, std::core::mem::alloc::Allocator alloc) @local => ((c3w::Window*)window).clipboard(alloc);
 fn void window_clipboard_write(void* window, String text) @local => ((c3w::Window*)window).set_clipboard(text);
 
 <*
@@ -3832,7 +3832,7 @@ fn void UiLayer.feed(&self, Cursor cursor, KeyBits keys, String text, float dt_m
 	self.held.clear();
 	foreach (key : c3w::EventKey::values)
 	{
-		if (keys.has(key)) self.held.push((cui::Key)key.code);
+		if (key.code != 0 && keys.has(key)) self.held.push((cui::Key)key.code);
 	}
 
 	cui::InputFrame frame = {
@@ -3860,7 +3860,7 @@ fn void UiLayer.feed(&self, Cursor cursor, KeyBits keys, String text, float dt_m
 	self.taken = { };
 	foreach (key : c3w::EventKey::values)
 	{
-		if (keys.has(key) && self.ui.key_taken((cui::Key)key.code)) self.taken.set(key);
+		if (key.code != 0 && keys.has(key) && self.ui.key_taken((cui::Key)key.code)) self.taken.set(key);
 	}
 }
 

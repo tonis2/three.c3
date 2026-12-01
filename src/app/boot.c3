@@ -615,7 +615,7 @@ fn int serve_relay(int port)
  Pokes the window's event loop awake. Called on the listener's thread.
 
  The one thing a foreign thread may do to a Cocoa run loop: `Window.wake` posts
- an application-defined event, which `getEvent` falls through its switch and
+ an application-defined event, which `poll` falls through its switch and
  hands to `NSApp`, which ignores it. So a wake costs exactly one extra iteration
  and changes nothing else.
 
