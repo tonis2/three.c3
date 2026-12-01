@@ -1442,6 +1442,7 @@ fn bool Scene.set_animation_lod(&self, NodeId id, float update_interval, bool sn
 		{
 			player.key_pose(self, owner);
 			self.update_sockets();
+			self.update_followers();
 		}
 	}
 	return true;

@@ -681,6 +681,39 @@ export class Object3D {
 		throw new Error(`no bone named "${name}" — ${this._boneList()}`);
 	}
 
+	// Pose every skinned mesh under this object from another character's rig and
+	// animations — for modular clothing in separate .glb files that carry weights
+	// against the same bone names without duplicating clips. Pass null to detach
+	// and restore the rest pose.
+	followRig(target) {
+		if (this._h === null) {
+			throw new Error(`followRig() needs ${this._name || 'the object'} to be in a scene — add it first`);
+		}
+		const meshes = [];
+		this.traverse((o) => { if (o._skin >= 0 && o._h !== null) meshes.push(o); });
+		if (target === null || target === undefined) {
+			for (const mesh of meshes) mesh._h.unfollowRig();
+			return this;
+		}
+		if (!(target instanceof Object3D)) {
+			throw new Error('followRig() expects an Object3D character or null');
+		}
+		if (target._h === null) {
+			throw new Error(`followRig() needs ${target._name || 'the target'} to be in a scene — add it first`);
+		}
+		if (!meshes.length) {
+			throw new Error(`followRig() needs at least one skinned mesh under ${this._name || 'this object'}`);
+		}
+		for (const mesh of meshes) {
+			if (!mesh._h.followRig(target._h)) {
+				throw new Error(
+					`followRig() could not match bones on "${mesh._name || 'mesh'}" to "${target._name || 'target'}" — ${target._boneList()}`
+				);
+			}
+		}
+		return this;
+	}
+
 	// What the rig does have, for the sentence above. `_bones` is set by
 	// `asset.instantiate()`; anything else is not a character and says so.
 	_boneList() {

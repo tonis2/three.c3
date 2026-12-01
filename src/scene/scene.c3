@@ -185,6 +185,7 @@ struct Instance
 struct Bucket
 {
 	AssetId asset;
+	AssetId pose_asset;
 	uint mesh;
 	uint material;
 	uint first;
@@ -537,6 +538,7 @@ struct SceneStats
 struct Draw @local
 {
 	AssetId asset;
+	AssetId pose_asset;
 	uint mesh;
 	uint material;
 	ulong key;
@@ -611,6 +613,9 @@ struct Scene
 	// The nodes being kept on bones — `Scene.attach_socket`. Empty in every scene
 	// that has not asked for one, which is almost all of them.
 	List{Socket} sockets;
+
+	// Skinned meshes borrowing another character's rig — `Scene.attach_follower`.
+	List {RigFollower} followers;
 
 	// The nodes kept on a hand controller — `Scene.track_hand`.
 	List{TrackedNode} tracked;
@@ -955,6 +960,7 @@ fn Scene* Scene.init(&self)
 	self.free_slots.init(mem, 16);
 	self.players.init(mem, 4);
 	self.sockets.init(mem, 4);
+	self.followers.init(mem, 4);
 	self.tracked.init(mem, 4);
 	self.morphs.init(mem, 4);
 	self.palettes.init(mem, 1);
@@ -1193,6 +1199,9 @@ fn void Scene.free(&self)
 	self.players.free();
 	self.sockets.free();
 	self.sockets = { };
+	foreach (&follower : self.followers) follower.joint_map.free();
+	self.followers.free();
+	self.followers = { };
 	self.tracked.free();
 	self.tracked = { };
 	foreach (&entry : self.morphs) entry.weights.free();
@@ -1366,7 +1375,10 @@ fn void Scene.set_skin(&self, NodeId id, int skin)
 	Node* node = self.node(id);
 	if (node == null) return;
 
+	self.detach_follower(id);
+	node = self.node(id);
 	node.skin = -1;
+	node.pose_asset = NO_ASSET;
 	node.pose = 0;
 	node.pose_next = 0;
 	node.pose_t = 0;
@@ -1636,6 +1648,7 @@ fn bool Scene.play(
 	// And anything hanging off a bone with it: a sword attached to a character
 	// that is then played should be in the played hand, not in the rest hand.
 	self.update_sockets();
+	self.update_followers();
 	return true;
 }
 
@@ -1750,6 +1763,7 @@ fn bool Scene.blend(&self, NodeId root, String[] clips, float[] weights, float f
 	if (fade <= 0) player.step_weights(0);
 	player.repose(self, loaded);
 	self.update_sockets();
+	self.update_followers();
 	return true;
 }
 
@@ -1797,6 +1811,7 @@ fn bool Scene.step_animations(&self, float dt)
 	}
 	// After the players, because a socket reads the pose they have just written.
 	self.update_sockets();
+	self.update_followers();
 	return playing;
 }
 
@@ -1885,6 +1900,7 @@ fn NodeId Scene.create_slot(&self, NodeId parent, AssetId asset, uint mesh, Stri
 		.material        = DEFAULT_MATERIAL,
 		.color           = { 1, 1, 1, 1 },
 		.skin            = -1,
+		.pose_asset      = NO_ASSET,
 		.file_body_asset = NO_ASSET,
 		.file_body       = -1,
 		.visible         = true,
@@ -3785,6 +3801,7 @@ fn void Scene.cull_subtree(
 					self.draws.push(
 						{
 							.asset = draw_asset,
+							.pose_asset = node.pose_asset.is_set() ? node.pose_asset : draw_asset,
 							.mesh = draw_mesh,
 							.material = node.material,
 							.key = bucket_key(draw_asset.index, draw_mesh),
@@ -3863,6 +3880,7 @@ fn void Scene.build_draw_list(
 			self.draws.push(
 				{
 					.asset = node.asset,
+					.pose_asset = node.pose_asset.is_set() ? node.pose_asset : node.asset,
 					.mesh = node.mesh,
 					.material = node.material,
 					.key = bucket_key(node.asset.index, node.mesh),
@@ -4029,6 +4047,8 @@ fn void Scene.build_draw_list(
 		}
 		if (a.key < b.key) return -1;
 		if (a.key > b.key) return 1;
+		if (a.pose_asset.index < b.pose_asset.index) return -1;
+		if (a.pose_asset.index > b.pose_asset.index) return 1;
 		// Last but one, and only so that copies routed through compute sit beside
 		// each other: they cannot share a bucket with copies that are not, and
 		// interleaving them would make four draws out of two.
@@ -4059,17 +4079,18 @@ fn void Scene.build_draw_list(
 	// Deliberately not equal to the first draw, so the first iteration always opens
 	// a bucket. `open_material` is part of that sentinel: two materials over one
 	// mesh are adjacent in the sort and share a key.
-	ulong open           = self.draws[0].key + 1;
-	uint open_material   = self.draws[0].material;
-	bool open_preskinned = self.draws[0].preskinned;
+	ulong open              = self.draws[0].key + 1;
+	uint open_material      = self.draws[0].material;
+	AssetId open_pose_asset = NO_ASSET;
+	bool open_preskinned    = self.draws[0].preskinned;
 	// Whether the bucket standing open belongs to a soft body. One of the two
 	// halves of "a soft copy never shares": this one closes the bucket a soft
 	// draw opened, and the `draw.soft` test below is what opens it.
-	bool open_soft       = false;
+	bool open_soft          = false;
 	// Where the next copy goes, counted rather than read off `self.instances`,
 	// because in a counting build there is no instance array to read it off. The two
 	// are the same number in every build that writes one.
-	uint placed          = 0;
+	uint placed             = 0;
 	foreach (draw : self.draws)
 	{
 		Node* node = &self.nodes[draw.slot];
@@ -4078,11 +4099,12 @@ fn void Scene.build_draw_list(
 		// key there is and still cannot share, because each one's vertices are its
 		// own buffer. So a soft draw always opens a bucket, and always closes it
 		// behind itself.
-		if (draw.key != open || draw.material != open_material || draw.preskinned != open_preskinned || draw.soft
-			|| open_soft)
+		if (draw.key != open || draw.material != open_material || draw.pose_asset != open_pose_asset
+			|| draw.preskinned != open_preskinned || draw.soft || open_soft)
 		{
 			open = draw.key;
 			open_material = draw.material;
+			open_pose_asset = draw.pose_asset;
 			open_preskinned = draw.preskinned;
 			open_soft = draw.soft;
 			// Read off the draw (which may have selected an LOD mesh) rather than unpacked
@@ -4090,6 +4112,7 @@ fn void Scene.build_draw_list(
 			self.buckets.push(
 				{
 					.asset = draw.asset,
+					.pose_asset = draw.pose_asset,
 					.mesh = draw.mesh,
 					.material = draw.material,
 					.first = placed,

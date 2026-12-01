@@ -127,6 +127,8 @@ fn void? JsRuntime.bind_node_methods(&self)
 	self.js.@method(node, "bindSkin", &js_bind_skin, self)!;
 	self.js.@method(node, "bindSocket", &js_bind_socket, self)!;
 	self.js.@method(node, "unbindSocket", &js_unbind_socket, self)!;
+	self.js.@method(node, "followRig", &js_follow_rig, self)!;
+	self.js.@method(node, "unfollowRig", &js_unfollow_rig, self)!;
 	self.js.@method(node, "xrTrack", &js_xr_track, self)!;
 	self.js.@method(node, "xrUntrack", &js_xr_untrack, self)!;
 	self.js.@method(node, "footIk", &js_foot_ik, self)!;
@@ -863,6 +865,16 @@ fn bool js_foot_ik_drop(JsRuntime* self, NodeRef root, uint serial) => root.scen
  side of it is three lines.
 *>
 fn bool js_unbind_socket(JsRuntime* self, NodeRef ref) => ref.scene.detach_socket(ref.id);
+
+// `garment.followRig(target)` — pose a skinned mesh from another character's rig and clips.
+fn bool js_follow_rig(JsRuntime* self, NodeRef garment, NodeRef target)
+{
+	if (garment.scene != target.scene) return false;
+	return garment.scene.attach_follower(garment.id, target.id);
+}
+
+// `garment.unfollowRig()` — detach a skinned mesh from any followed rig and restore its rest pose.
+fn bool js_unfollow_rig(JsRuntime* self, NodeRef ref) => ref.scene.detach_follower(ref.id);
 
 <*
  `node.bindSkin(skin, compute)` — tell a node which skin poses it.

@@ -215,6 +215,7 @@ fn bool? js_cutscene_drop_clip(JsRuntime* self, js::Value handle, String name)
 			if (player.asset == id && player.layer_count > 0) player.pose(scene, owner);
 		}
 		scene.update_sockets();
+		scene.update_followers();
 	}
 	return true;
 }

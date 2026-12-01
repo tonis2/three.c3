@@ -1652,8 +1652,9 @@ fn void MeshPass.build_draw_records(&self, uint slot)
 		// Both halves or neither. A mesh carries influences and an asset carries the
 		// table they index; either one without the other is a palette read through a
 		// null pointer, which is a device-lost rather than a bad picture.
-		Asset* owner = self.assets.slot(bucket.asset);
-		bool skinned = mesh.has_skin && owner != null && owner.poses.buffer != null;
+		AssetId pose_id = bucket.pose_asset.is_set() ? bucket.pose_asset : bucket.asset;
+		Asset* pose_owner = self.assets.slot(pose_id);
+		bool skinned = mesh.has_skin && pose_owner != null && pose_owner.poses.buffer != null;
 
 		// The two skinning paths are exclusive, and the record says which one this
 		// bucket took. A pre-skinned bucket's vertices were posed before the render
@@ -1696,7 +1697,7 @@ fn void MeshPass.build_draw_records(&self, uint slot)
 			.tangents = (Vec4*)(tangents ? mesh.tangents.address : 0),
 			.joints = (uint[<4>]*)(skinned ? mesh.joints.address : 0),
 			.weights = (Vec4*)(skinned ? mesh.weights.address : 0),
-			.palette = (SkinJoint*)(skinned ? owner.poses.address
+			.palette = (SkinJoint*)(skinned ? pose_owner.poses.address
 				: 0), // Not on a soft bucket: a soft body's positions are this frame's
 				// deformed ones, and displacing them by a blend shape authored against
 				// the rest mesh would be two deformations fighting over one vertex.
@@ -3201,6 +3202,7 @@ fn ulong? MeshPass.write_live_poses(&self, Gpu* gpu, uint slot)
 	// place that walks the table anyway — and *first*, so the two passes below
 	// agree about what is in it.
 	if (self.scene.palettes.len() > 0) self.scene.sweep_palettes();
+	if (self.scene.followers.len() > 0) self.scene.sweep_followers();
 
 	// Two passes over the players: one to size the buffer, one to fill it. The
 	// alternative is growing while writing, and the addresses handed to instances
@@ -3219,7 +3221,15 @@ fn ulong? MeshPass.write_live_poses(&self, Gpu* gpu, uint slot)
 		}
 	}
 	foreach (&entry : self.scene.palettes) needed += entry.matrices.len();
-	if (needed == 0) return 0;
+	foreach (&follower : self.scene.followers)
+	{
+		if (!follower.direct) needed += follower.joint_map.len();
+	}
+	if (needed == 0)
+	{
+		if (self.scene.followers.len() > 0) self.scene.update_followers();
+		return 0;
+	}
 
 	gpu.grow_slot_buffer(&self.pose_buffers[slot], &self.pose_capacity[slot], needed, INITIAL_INSTANCES,
 		SkinJoint::size)!;
@@ -3310,6 +3320,74 @@ fn ulong? MeshPass.write_live_poses(&self, Gpu* gpu, uint slot)
 		foreach (j, pose : entry.matrices) palette[at + j] = pack_skin_joint(pose);
 		mesh_node.pose = POSE_LIVE | at;
 		at += (uint)entry.matrices.len();
+	}
+
+	// Rig followers run last so both direct sharing and remapped copies see every
+	// base character's final `POSE_LIVE` slice for this frame.
+	SkinJoint identity_joint = { .rot = { 0, 0, 0, 1 }, .pos_scale = { 0, 0, 0, 1 } };
+	foreach (&follower : self.scene.followers)
+	{
+		Node* garment = self.scene.node(follower.node);
+		Node* base = self.scene.node(follower.character);
+		if (garment == null || base == null) continue;
+		garment.pose_asset = base.asset;
+
+		if (follower.direct)
+		{
+			garment.pose = base.pose;
+			garment.pose_next = base.pose_next;
+			garment.pose_t = base.pose_t;
+			continue;
+		}
+
+		Asset* base_owner = self.assets.slot(base.asset);
+		sz count = follower.joint_map.len();
+		if ((base.pose & POSE_LIVE) != 0)
+		{
+			uint base_at = base.pose & ~POSE_LIVE;
+			sz base_count = (base_owner != null && follower.source_skin < base_owner.skins.len())
+				? base_owner.skins[follower.source_skin].joints.len()
+				: 0;
+			for (sz j = 0; j < count; j++)
+			{
+				int k = follower.joint_map[j];
+				palette[at + j] = (k >= 0 && (sz)k < base_count && base_at + (uint)k < at)
+					? palette[base_at + (uint)k]
+					: identity_joint;
+			}
+		}
+		else if (base_owner != null)
+		{
+			if (base_owner.pose_mirror.len == 0) self.assets.ensure_pose_mirror(base.asset);
+			for (sz j = 0; j < count; j++)
+			{
+				int k = follower.joint_map[j];
+				usz p0 = k >= 0 ? (usz)base.pose + (usz)k : usz::max;
+				if (k >= 0 && p0 < base_owner.pose_mirror.len)
+				{
+					Matrix4f m = base_owner.pose_mirror[p0];
+					usz p1 = (usz)base.pose_next + (usz)k;
+					if (base.pose_t > 0.0f && p1 < base_owner.pose_mirror.len)
+					{
+						m = mix_rigid(m, base_owner.pose_mirror[p1], base.pose_t);
+					}
+					palette[at + j] = pack_skin_joint(m);
+				}
+				else
+				{
+					palette[at + j] = identity_joint;
+				}
+			}
+		}
+		else
+		{
+			for (sz j = 0; j < count; j++) palette[at + j] = identity_joint;
+		}
+
+		garment.pose = POSE_LIVE | at;
+		garment.pose_next = 0;
+		garment.pose_t = 0.0f;
+		at += (uint)count;
 	}
 
 	if (self.frame_key_enabled)
@@ -3577,7 +3655,8 @@ fn void? MeshPass.skin(&self, Gpu* gpu, vk::CommandBuffer cmd, uint slot)
 
 		GpuMesh* mesh = self.assets.mesh(bucket.asset, bucket.mesh);
 		if (mesh == null) continue;
-		Asset* owner = self.assets.slot(bucket.asset);
+		AssetId pose_id = bucket.pose_asset.is_set() ? bucket.pose_asset : bucket.asset;
+		Asset* owner = self.assets.slot(pose_id);
 		if (owner == null || owner.poses.buffer == null) continue;
 
 		SkinPush push = {

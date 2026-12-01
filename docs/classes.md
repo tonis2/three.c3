@@ -181,6 +181,7 @@ material is one draw call.
 - `stop()`
 - `setAnimationLod({ interval, snap })` — throttle pose updates and snap baked frames
 - `socket(bone)`
+- `followRig(target)` — pose skinned meshes under this object from another character's rig and clips (`null` to detach)
 - `footIk(options)` — feet on the ground; `{ skeleton: true }` characters only. See Foot IK
 - `setCullVolume(options)` — anchor a sphere or cylinder cull volume on this subtree
 - `clearCullVolume()` — remove any cull volume anchored on this node
@@ -1210,6 +1211,7 @@ if (hero.animation.name === 'land' && !hero.animation.playing) hero.play('idle',
 - `stop()`
 - `setAnimationLod({ interval, snap })` — throttle pose updates and snap baked frames
 - `socket(bone)`
+- `followRig(target)` — pose skinned meshes under this object from another character's rig and clips (`null` to detach)
 - `footIk(options)` — feet on the ground; `{ skeleton: true }` characters only. See Foot IK
 - `setCullVolume(options)` — anchor a sphere or cylinder cull volume on this subtree
 - `clearCullVolume()` — remove any cull volume anchored on this group
@@ -1635,6 +1637,7 @@ Asking for a bone the rig has not throws, with the list of the ones it has.
 ### Methods
 
 - `socket(boneName)`
+- `followRig(target)` — bind separate skinned clothing/parts (loaded from another `.glb` with matching bone names and no clips) to borrow `target`'s skeleton and animation pose; exact-order rigs share `target`'s baked GPU pose table directly, and reordered or subset rigs remap by bone name automatically (`followRig(null)` detaches and restores rest pose)
 
 ## Foot IK
 

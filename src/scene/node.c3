@@ -165,6 +165,11 @@ struct Node
 	// culled against and whether the draw sets a skin flag at all.
 	int skin;
 
+	// Whose baked pose table `pose` / `pose_next` index into, or `NO_ASSET` to
+	// read from `asset` itself. Set by `Scene.attach_follower` when a separate
+	// garment mesh borrows another character's rig and clips.
+	AssetId pose_asset;
+
 	// Where this node's joint matrices start, in matrices, with `POSE_LIVE` in
 	// the top bit for a character posed from its bone nodes — or from matrices an
 	// application handed over, `Scene.set_palette` — rather than from a baked

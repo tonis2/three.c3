@@ -781,8 +781,20 @@ fn LivePalette* Scene.live_palette(&self, NodeId id)
 *>
 fn collision::Aabb3 Scene.skinned_box(&self, Assets* assets, NodeId id, AssetId asset, collision::Aabb3 bounds)
 {
-	Asset* owner = assets.slot(asset);
-	if (owner != null && owner.pose_matrices > 0) bounds = owner.skinned_bounds;
+	Node* node = self.node(id);
+	bool borrows = node != null && node.pose_asset.is_set();
+	Asset* owner = assets.slot(borrows ? node.pose_asset : asset);
+	if (owner != null && owner.pose_matrices > 0)
+	{
+		if (borrows)
+		{
+			bounds.expand_by_aabb(owner.skinned_bounds);
+		}
+		else
+		{
+			bounds = owner.skinned_bounds;
+		}
+	}
 	// Checked first so a scene that poses nothing by hand pays no scan.
 	if (self.palettes.len() > 0)
 	{
@@ -1104,7 +1116,7 @@ fn void Scene.update_sockets(&self)
  by a slerp — `weight` of the second. A socket's half of interpolating between two
  baked frames.
 *>
-fn Matrix4f mix_rigid(Matrix4f from, Matrix4f to, float weight) @local
+fn Matrix4f mix_rigid(Matrix4f from, Matrix4f to, float weight)
 {
 	Vec3 from_position;
 	Quaternionf from_rotation;
@@ -1145,4 +1157,226 @@ fn Matrix4f* Scene.composed_joint(&self, NodeId mesh, uint skin, uint joint)
 		}
 	}
 	return null;
+}
+
+// ============================================================================
+// Shared-rig followers (separate skinned garments borrowing a base rig's pose)
+// ============================================================================
+
+<*
+ A skinned mesh node posed by another character's rig and animations.
+
+ When the garment's joint names match the base rig in order (`direct == true`),
+ it reads the base asset's baked GPU pose table (or live palette slice) directly
+ with zero per-frame matrix work and full GPU instancing. Otherwise `joint_map`
+ gathers the base character's posed joints by name into the frame's live palette.
+*>
+struct RigFollower
+{
+	NodeId node;
+	NodeId character;
+	uint skin;
+	uint source_skin;
+	bool direct;
+	List {int} joint_map; // owned; garment joint index -> base joint index or -1
+}
+
+fn void Scene.restore_rest_pose(&self, NodeId id)
+{
+	Node* node = self.node(id);
+	if (node == null) return;
+	node.pose_asset = NO_ASSET;
+	node.pose = 0;
+	node.pose_next = 0;
+	node.pose_t = 0;
+	if (node.skin >= 0 && self.assets != null)
+	{
+		Asset* owner = self.assets.slot(node.asset);
+		if (owner != null && node.skin < owner.skins.len())
+		{
+			node.pose = owner.skins[node.skin].rest_offset;
+		}
+	}
+	self.mark_subtree_dirty(id);
+}
+
+fn bool Scene.find_skinned(&self, NodeId id, NodeId skip, NodeId* character, uint* skin)
+{
+	Node* node = self.node(id);
+	if (node == null) return false;
+
+	if (id != skip && node.skin >= 0 && !node.pose_asset.is_set())
+	{
+		Asset* owner = self.assets.slot(node.asset);
+		if (owner != null && node.skin < owner.skins.len() && owner.skins[node.skin].joints.len() > 0)
+		{
+			*character = id;
+			*skin = (uint)node.skin;
+			return true;
+		}
+	}
+
+	foreach (child : node.children)
+	{
+		if (self.find_skinned(child, skip, character, skin)) return true;
+	}
+	return false;
+}
+
+<*
+ Binds a skinned mesh node to borrow its pose from a rigged character at `root`.
+
+ Matches joints by bone name. Re-attaching a node replaces its previous target.
+
+ @param node : "Skinned mesh node whose vertices will follow `root`"
+ @param root : "Root or skinned mesh node of the target character"
+ @return "True when both sides carry compatible skeletons with at least one matching bone"
+*>
+fn bool Scene.attach_follower(&self, NodeId node, NodeId root)
+{
+	if (self.assets == null) return false;
+	Node* garment = self.node(node);
+	if (garment == null || garment.skin < 0) return false;
+
+	Asset* garment_owner = self.assets.slot(garment.asset);
+	if (garment_owner == null || garment.skin >= garment_owner.skins.len()) return false;
+
+	NodeId character = NO_NODE;
+	uint source_skin = 0;
+	if (!self.find_skinned(root, node, &character, &source_skin)) return false;
+
+	Node* base = self.node(character);
+	if (base == null) return false;
+	Asset* base_owner = self.assets.slot(base.asset);
+	if (base_owner == null || source_skin >= base_owner.skins.len()) return false;
+
+	AssetSkin* garment_rig = &garment_owner.skins[garment.skin];
+	AssetSkin* base_rig = &base_owner.skins[source_skin];
+	if (garment_rig.joints.len() == 0 || base_rig.joints.len() == 0) return false;
+
+	List {int} joint_map;
+	joint_map.init(mem, garment_rig.joints.len());
+
+	bool direct = garment_rig.joints.len() <= base_rig.joints.len();
+	usz matched = 0;
+	for (sz j = 0; j < garment_rig.joints.len(); j++)
+	{
+		int mapped = -1;
+		uint gsrc = garment_rig.joints[j];
+		if (gsrc < garment_owner.nodes.len())
+		{
+			String gname = garment_owner.nodes[gsrc].name;
+			if (gname.len > 0)
+			{
+				foreach (k, bsrc : base_rig.joints)
+				{
+					if (bsrc < base_owner.nodes.len() && base_owner.nodes[bsrc].name == gname)
+					{
+						mapped = (int)k;
+						break;
+					}
+				}
+			}
+		}
+		joint_map.push(mapped);
+		if (mapped >= 0) matched++;
+		if (mapped != (int)j) direct = false;
+	}
+
+	if (matched == 0)
+	{
+		joint_map.free();
+		return false;
+	}
+
+	if (!direct) self.assets.ensure_pose_mirror(base.asset);
+
+	self.detach_follower(node);
+	self.followers.push({
+		.node = node,
+		.character = character,
+		.skin = (uint)garment.skin,
+		.source_skin = source_skin,
+		.direct = direct,
+		.joint_map = joint_map,
+	});
+
+	garment = self.node(node);
+	base = self.node(character);
+	if (garment != null && base != null)
+	{
+		garment.pose_asset = base.asset;
+		if (direct)
+		{
+			garment.pose = base.pose;
+			garment.pose_next = base.pose_next;
+			garment.pose_t = base.pose_t;
+		}
+		self.mark_subtree_dirty(node);
+	}
+	return true;
+}
+
+<*
+ Detaches a skinned mesh node from any character rig it is following and restores its rest pose.
+
+ @param node : "Garment mesh node to detach"
+ @return "True if the node was following a rig"
+*>
+fn bool Scene.detach_follower(&self, NodeId node)
+{
+	foreach (i, &follower : self.followers)
+	{
+		if (follower.node != node) continue;
+		follower.joint_map.free();
+		self.followers.remove_at(i);
+		self.restore_rest_pose(node);
+		return true;
+	}
+	return false;
+}
+
+<*
+ Removes follower entries whose garment or target character has died, restoring surviving garments to rest.
+*>
+fn void Scene.sweep_followers(&self)
+{
+	if (self.followers.len() == 0) return;
+
+	for (sz i = self.followers.len(); i > 0; i--)
+	{
+		RigFollower* f = &self.followers[i - 1];
+		Node* garment = self.node(f.node);
+		Node* base = self.node(f.character);
+		if (garment == null || base == null || garment.skin < 0 || base.skin < 0)
+		{
+			NodeId live_garment = garment != null ? f.node : NO_NODE;
+			f.joint_map.free();
+			self.followers.remove_at(i - 1);
+			if (live_garment.is_set()) self.restore_rest_pose(live_garment);
+		}
+	}
+}
+
+<*
+ Syncs baked pose offsets for direct rig followers after animations step or change.
+*>
+fn void Scene.update_followers(&self)
+{
+	if (self.followers.len() == 0) return;
+	self.sweep_followers();
+
+	foreach (&f : self.followers)
+	{
+		Node* garment = self.node(f.node);
+		Node* base = self.node(f.character);
+		if (garment == null || base == null) continue;
+		garment.pose_asset = base.asset;
+		if (f.direct)
+		{
+			garment.pose = base.pose;
+			garment.pose_next = base.pose_next;
+			garment.pose_t = base.pose_t;
+		}
+	}
 }

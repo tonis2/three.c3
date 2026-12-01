@@ -725,6 +725,7 @@ fn vk::Rect2D MeshPass.scene_cache_update(&self, SceneCache* cache, Target* targ
 		ulong world_state = hash_bytes(KEY_SEED, &node.world, Matrix4f::size);
 		ulong projection_state = @hash_value(projection_base, world_state);
 		projection_state = @hash_value(projection_state, node.asset);
+		projection_state = @hash_value(projection_state, node.pose_asset);
 		projection_state = @hash_value(projection_state, node.mesh);
 		projection_state = @hash_value(projection_state, mesh.bounds);
 		projection_state = @hash_value(projection_state, material.bounds);
@@ -772,6 +773,7 @@ fn vk::Rect2D MeshPass.scene_cache_update(&self, SceneCache* cache, Target* targ
 		}
 		ulong state = world_state;
 		state = @hash_value(state, node.asset);
+		state = @hash_value(state, node.pose_asset);
 		state = @hash_value(state, node.mesh);
 		state = @hash_value(state, node.static_caster);
 		state = @hash_value(state, mesh.index_count);

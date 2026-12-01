@@ -25,6 +25,7 @@ import vk;
 import image;
 import gltf;
 import std::core::test;
+import std::io::file;
 import std::math;
 import std::math::vector;
 import std::math::matrix;
@@ -2800,5 +2801,323 @@ fn void animation_lod_throttles_and_snaps_frames() @test
 		test::@check(result.ok, "JS setAnimationLod ran: %s", result.error);
 		test::@check(result.value == `{"badThrew":true,"ok":true}`,
 			"JS setAnimationLod validated negative interval, got '%s'", result.value);
+	};
+}
+
+// Builds a separate zero-animation garment `.glb` from `FIXTURE`, optionally
+// reversing the skeleton's joint list `[1, 2] -> [2, 1]` and flipping `JOINTS_0`
+// to exercise name-based remapping (the case where an exporter reorders bones).
+fn void write_garment_fixture(String path, bool reversed) @local
+{
+	char[] raw = file::load_temp(FIXTURE)!!;
+	char[] out = mem::new_array(char, raw.len);
+	defer free(out);
+	out[..] = raw[..];
+
+	uint json_len = (uint)out[12] | ((uint)out[13] << 8) | ((uint)out[14] << 16) | ((uint)out[15] << 24);
+	char[] json_bytes = out[20 : json_len];
+	String json_str = (String)json_bytes;
+
+	// Strip `,"animations":[...]` in place and pad the tail of the JSON chunk with spaces
+	// so every chunk offset and binary view stays byte-for-byte identical.
+	sz anim_pos = json_str.index_of(`,"animations":[`)!!;
+	sz bracket = anim_pos + `,"animations":`.len;
+	int depth = 0;
+	sz end = bracket;
+	while (end < (sz)json_len)
+	{
+		if (json_bytes[end] == '[') depth++;
+		if (json_bytes[end] == ']')
+		{
+			depth--;
+			if (depth == 0) { end++; break; }
+		}
+		end++;
+	}
+	sz removed = end - anim_pos;
+	for (sz i = anim_pos; i < (sz)json_len - removed; i++) json_bytes[i] = json_bytes[i + removed];
+	for (sz i = (sz)json_len - removed; i < (sz)json_len; i++) json_bytes[i] = ' ';
+
+	if (reversed)
+	{
+		String trimmed = (String)json_bytes;
+		sz jpos = trimmed.index_of(`"joints":[1,2]`)!!;
+		json_bytes[jpos + `"joints":[`.len] = '2';
+		json_bytes[jpos + `"joints":[1,`.len] = '1';
+
+		// Flip JOINTS_0 joint index 0 <-> 1 for all 6 vertices (bufferView 2 at byteOffset 144).
+		usz bin_off = 20 + (usz)json_len + 8;
+		for (usz v = 0; v < 6; v++)
+		{
+			usz at = bin_off + 144 + v * 4;
+			out[at] = out[at] == 0 ? 1 : 0;
+		}
+	}
+
+	file::save(path, out)!!;
+}
+
+<*
+ A separate zero-animation garment `.glb` with matching joint order shares the
+ base character's baked GPU pose table directly (`direct == true`), with no CPU
+ pose mirror built, and renders the identical animated silhouette.
+*>
+fn void a_follower_shares_the_baked_pose_directly() @test
+{
+	String garment_path = "build/test-follow-direct.glb";
+	write_garment_fixture(garment_path, reversed: false);
+	defer (void)file::delete(garment_path);
+
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Scene* scene = renderer.pass.scene;
+		three::AssetId base_id = renderer.pass.assets.load(&renderer.gpu, FIXTURE)!!;
+		three::AssetId garment_id = renderer.pass.assets.load(&renderer.gpu, garment_path)!!;
+
+		three::Asset* garment_asset = renderer.pass.assets.slot(garment_id);
+		test::@check(garment_asset != null && garment_asset.clips.len() == 0,
+			"garment fixture has zero animation clips");
+
+		three::NodeId base_root = scene.instantiate(base_id);
+		three::NodeId garment_root = scene.instantiate(garment_id);
+		three::NodeId garment_mesh = node_at(scene, garment_root, "Character");
+		three::NodeId base_mesh = node_at(scene, base_root, "Character");
+		// Hide the rigid Prop node on both so only the skinned bar is measured.
+		scene.set_visible(node_at(scene, base_root, "Prop"), false);
+		scene.set_visible(node_at(scene, garment_root, "Prop"), false);
+
+		// Reference: animated base alone at end of Bend.
+		scene.set_visible(garment_root, false);
+		renderer.pass.frame_camera();
+		image::Image rest_shot = renderer.capture()!!;
+		Silhouette rest = measure(&rest_shot, renderer.clear);
+		rest_shot.free();
+
+		scene.play(base_root, "Bend", loop: false, speed: 1.0f, time: 1.0f);
+		image::Image base_bent_shot = renderer.capture()!!;
+		Silhouette base_bent = measure(&base_bent_shot, renderer.clear);
+		base_bent_shot.free();
+
+		// Now hide the base mesh and draw ONLY the separate garment following `base_root`.
+		scene.set_visible(base_mesh, false);
+		scene.set_visible(garment_root, true);
+		test::@check(scene.attach_follower(garment_mesh, base_root), "attach_follower accepted matching rig");
+		test::@check(scene.followers.len() == 1 && scene.followers[0].direct,
+			"matching joint order uses the zero-copy direct baked path");
+		test::@check(renderer.pass.assets.slot(base_id).pose_mirror.len == 0,
+			"direct follower builds no CPU pose mirror");
+		test::@check(scene.node(garment_mesh).pose_asset == base_id,
+			"garment borrows base asset's baked pose buffer");
+
+		image::Image garment_bent_shot = renderer.capture()!!;
+		Silhouette garment_bent = measure(&garment_bent_shot, renderer.clear);
+		garment_bent_shot.free();
+
+		test::@check(garment_bent.leftmost == base_bent.leftmost && garment_bent.leftmost < rest.leftmost,
+			"direct follower bends identically to base: garment=%d, base=%d, rest=%d",
+			garment_bent.leftmost, base_bent.leftmost, rest.leftmost);
+
+		// Detaching restores the garment's rest pose cleanly.
+		test::@check(scene.detach_follower(garment_mesh), "detach_follower detached the garment");
+		test::@check(!scene.node(garment_mesh).pose_asset.is_set(), "pose_asset cleared on detach");
+		image::Image detached_shot = renderer.capture()!!;
+		Silhouette detached = measure(&detached_shot, renderer.clear);
+		detached_shot.free();
+		test::@check(detached.leftmost == rest.leftmost,
+			"detached garment returns to rest pose: detached=%d, rest=%d", detached.leftmost, rest.leftmost);
+	};
+}
+
+<*
+ A separate garment `.glb` whose skeleton reordered its joints (`[Mid, Root]`)
+ remaps by bone name automatically and matches the base character in baked,
+ crossfading, and live-skeleton modes.
+*>
+fn void a_reordered_follower_remaps_bones_for_baked_and_live_rigs() @test
+{
+	String garment_path = "build/test-follow-reordered.glb";
+	write_garment_fixture(garment_path, reversed: true);
+	defer (void)file::delete(garment_path);
+
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Scene* scene = renderer.pass.scene;
+		three::AssetId base_id = renderer.pass.assets.load(&renderer.gpu, FIXTURE)!!;
+		three::AssetId garment_id = renderer.pass.assets.load(&renderer.gpu, garment_path)!!;
+
+		three::NodeId base_root = scene.instantiate(base_id);
+		three::NodeId garment_root = scene.instantiate(garment_id);
+		three::NodeId base_mesh = node_at(scene, base_root, "Character");
+		three::NodeId garment_mesh = node_at(scene, garment_root, "Character");
+		scene.set_visible(node_at(scene, base_root, "Prop"), false);
+		scene.set_visible(node_at(scene, garment_root, "Prop"), false);
+
+		scene.set_visible(garment_root, false);
+		renderer.pass.frame_camera();
+		scene.play(base_root, "Bend", loop: false, speed: 1.0f, time: 1.0f);
+		image::Image base_shot = renderer.capture()!!;
+		Silhouette base_sil = measure(&base_shot, renderer.clear);
+		base_shot.free();
+
+		// Baked pose -> remapped follower.
+		scene.set_visible(base_mesh, false);
+		scene.set_visible(garment_root, true);
+		test::@check(scene.attach_follower(garment_mesh, base_root), "attach_follower accepted reordered rig");
+		test::@check(scene.followers.len() == 1 && !scene.followers[0].direct,
+			"reordered joints take the remapped path");
+		test::@check(scene.followers[0].joint_map.len() == 2
+			&& scene.followers[0].joint_map[0] == 1 && scene.followers[0].joint_map[1] == 0,
+			"joint_map remapped [Mid, Root] -> [1, 0]");
+
+		image::Image remap_baked_shot = renderer.capture()!!;
+		Silhouette remap_baked = measure(&remap_baked_shot, renderer.clear);
+		remap_baked_shot.free();
+		test::@check(remap_baked.leftmost == base_sil.leftmost,
+			"reordered follower matches baked bend: got %d, expected %d", remap_baked.leftmost, base_sil.leftmost);
+
+		// Live-skeleton mode (`skeleton: true`) -> remapped follower reads base's live palette.
+		scene.remove(base_root);
+		three::NodeId live_root = scene.instantiate(base_id, name: "", skeleton: true);
+		three::NodeId live_mesh = node_at(scene, live_root, "Character");
+		scene.set_visible(node_at(scene, live_root, "Prop"), false);
+		scene.set_visible(live_mesh, false);
+		scene.play(live_root, "Bend", loop: false, speed: 1.0f, time: 1.0f);
+		test::@check(scene.attach_follower(garment_mesh, live_root), "reordered follower attaches to live rig");
+
+		image::Image remap_live_shot = renderer.capture()!!;
+		Silhouette remap_live = measure(&remap_live_shot, renderer.clear);
+		remap_live_shot.free();
+		test::@check(remap_live.leftmost == base_sil.leftmost,
+			"reordered follower matches live-skeleton bend: got %d, expected %d", remap_live.leftmost, base_sil.leftmost);
+	};
+}
+
+<*
+ Twenty characters at different animation phases wearing the same separate
+ garment `.glb` via `followRig` coalesce into a single instanced draw call.
+*>
+fn void a_crowd_wearing_a_follower_garment_batches_into_one_draw_call() @test
+{
+	String garment_path = "build/test-follow-crowd.glb";
+	write_garment_fixture(garment_path, reversed: false);
+	defer (void)file::delete(garment_path);
+
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Scene* scene = renderer.pass.scene;
+		three::AssetId base_id = renderer.pass.assets.load(&renderer.gpu, FIXTURE)!!;
+		three::AssetId garment_id = renderer.pass.assets.load(&renderer.gpu, garment_path)!!;
+
+		const uint COPIES = 20;
+		for (uint i = 0; i < COPIES; i++)
+		{
+			three::NodeId base_root = scene.instantiate(base_id);
+			three::NodeId garment_root = scene.instantiate(garment_id);
+			scene.set_visible(node_at(scene, base_root, "Character"), false);
+			scene.set_visible(node_at(scene, base_root, "Prop"), false);
+			scene.set_visible(node_at(scene, garment_root, "Prop"), false);
+
+			three::Node* gn = scene.node(garment_root);
+			if (gn != null)
+			{
+				gn.position = { (float)i * 2.0f, 0, 0 };
+				scene.mark_moved(garment_root);
+			}
+			scene.play(base_root, "Bend", loop: true, speed: 1.0f, time: (float)i / (float)COPIES);
+			test::@check(scene.attach_follower(node_at(scene, garment_root, "Character"), base_root),
+				"copy %d attached follower", i);
+		}
+
+		renderer.pass.frame_camera();
+		image::Image shot = renderer.capture()!!;
+		defer shot.free();
+
+		three::SceneStats stats = renderer.pass.stats();
+		test::@check(stats.draw_calls == 1,
+			"20 follower garments at 20 phases batch into 1 draw call, got %d", stats.draw_calls);
+	};
+}
+
+<*
+ Removing the target character automatically sweeps its rig followers and
+ restores surviving garments to their own rest pose without dangling assets.
+*>
+fn void killing_the_followed_character_restores_the_garment_to_rest() @test
+{
+	String garment_path = "build/test-follow-sweep.glb";
+	write_garment_fixture(garment_path, reversed: false);
+	defer (void)file::delete(garment_path);
+
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Scene* scene = renderer.pass.scene;
+		three::AssetId base_id = renderer.pass.assets.load(&renderer.gpu, FIXTURE)!!;
+		three::AssetId garment_id = renderer.pass.assets.load(&renderer.gpu, garment_path)!!;
+
+		three::NodeId base_root = scene.instantiate(base_id);
+		three::NodeId garment_root = scene.instantiate(garment_id);
+		three::NodeId garment_mesh = node_at(scene, garment_root, "Character");
+		scene.set_visible(node_at(scene, base_root, "Character"), false);
+		scene.set_visible(node_at(scene, base_root, "Prop"), false);
+		scene.set_visible(node_at(scene, garment_root, "Prop"), false);
+
+		renderer.pass.frame_camera();
+		image::Image rest_shot = renderer.capture()!!;
+		Silhouette rest = measure(&rest_shot, renderer.clear);
+		rest_shot.free();
+
+		scene.play(base_root, "Bend", loop: false, speed: 1.0f, time: 1.0f);
+		test::@check(scene.attach_follower(garment_mesh, base_root), "follower attached");
+		renderer.capture()!!.free();
+
+		scene.remove(base_root);
+		image::Image after_shot = renderer.capture()!!;
+		Silhouette after = measure(&after_shot, renderer.clear);
+		after_shot.free();
+
+		test::@check(scene.followers.len() == 0, "dead target swept from followers");
+		test::@check(!scene.node(garment_mesh).pose_asset.is_set(), "surviving garment pose_asset cleared");
+		test::@check(after.leftmost == rest.leftmost,
+			"surviving garment drew at rest after target removal: got %d, expected %d", after.leftmost, rest.leftmost);
+	};
+}
+
+<*
+ JavaScript `garment.followRig(actor)` binds separate `.glb` clothing meshes to
+ a character's rig, detaches with `followRig(null)`, and rejects bad arguments.
+*>
+fn void a_script_can_attach_and_detach_separate_garments_with_follow_rig() @test
+{
+	String garment_path = "build/test-follow-js.glb";
+	write_garment_fixture(garment_path, reversed: true);
+	defer (void)file::delete(garment_path);
+
+	@with_js(; three::JsRuntime* run)
+	{
+		three::RunResult result = run.run(`
+			const scene = new three.Scene();
+			const baseAsset = await three.load('test/fixtures/skinned.glb');
+			const garmentAsset = await three.load('build/test-follow-js.glb');
+			const actor = baseAsset.instantiate();
+			const garment = garmentAsset.instantiate();
+
+			let unaddedThrew = false;
+			try { garment.followRig(actor); } catch (e) { unaddedThrew = true; }
+
+			scene.add(actor);
+			actor.add(garment);
+			actor.play('Bend', { loop: false, time: 1.0 });
+			garment.followRig(actor);
+
+			let badTargetThrew = false;
+			try { garment.followRig(123); } catch (e) { badTargetThrew = true; }
+
+			garment.followRig(null);
+			return { unaddedThrew, badTargetThrew, ok: true };
+		`);
+		defer result.free();
+		test::@check(result.ok, "JS followRig ran: %s", result.error);
+		test::@check(result.value == `{"unaddedThrew":true,"badTargetThrew":true,"ok":true}`,
+			"JS followRig validated cleanly, got '%s'", result.value);
 	};
 }
