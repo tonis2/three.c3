@@ -54,6 +54,12 @@ struct ShadowManager
 	// buffer to point at.
 	ShadowGpuView[SHADOW_MAX_VIEWS] packed;
 	uint packed_count;
+	// Pan-debounce state: consecutive static-invalidation frames switch to single-pass FULL
+	// instead of rebuilding and copying the static cache on every moving frame.
+	uint last_static_rev;
+	uint last_sun_sig;
+	uint static_churn_streak;
+	bool had_static_key;
 }
 
 // How far the camera's focus or a shadowed light moves before the residency
@@ -288,7 +294,8 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 	{
 		width = math::max(sun_size, local_size);
 		height = width;
-		usz bytes_per_texel = self.scene.static_nodes > 0 ? 8 : 4;
+		usz bpt = manager.atlas.bytes_per_texel();
+		usz bytes_per_texel = self.scene.static_nodes > 0 ? bpt * 2 : bpt;
 		while ((usz)width * height < texels)
 		{
 			uint w = width;
@@ -367,7 +374,16 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 	collision::Aabb3 bounds = self.scene.bounds(&self.assets);
 	collision::Aabb3 focus;
 	float focus_radius = 0;
-	if (self.shadows.follow)
+	bool explicit_focus = self.shadows.focus_radius > 0.0f;
+	if (explicit_focus)
+	{
+		Vec3 center = self.shadows.focus_center;
+		float r = self.shadows.focus_radius;
+		Vec3 reach = { r, r, r };
+		focus = { .min = center - reach, .max = center + reach };
+		focus_radius = r;
+	}
+	else if (self.shadows.follow)
 	{
 		ViewSphere seen = self.camera.view_sphere(aspect, self.shadows.reach(self.camera.distance));
 		Vec3 center = math::min(math::max(seen.center, bounds.min), bounds.max);
@@ -376,7 +392,7 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 		focus_radius = seen.radius;
 	}
 	self.shadows.fit(self.lighting.lights[0].direction, bounds, focus,
-		stable: self.scene.static_nodes > 0, focus_radius: focus_radius);
+		stable: self.scene.static_nodes > 0 && !explicit_focus, focus_radius: focus_radius);
 	self.shadows.live = true;
 }
 
@@ -496,8 +512,8 @@ fn ShadowRect shadow_rect_union(ShadowRect a, ShadowRect b)
 	return { x, y, right - x, bottom - y };
 }
 
-// Conservative atlas rectangle of rigid copies. A corner behind the projection
-// plane makes the clipped shape unbounded in ndc, so that case takes the tile.
+// Conservative atlas rectangle of rigid or skinned copies. A corner behind the
+// projection plane makes the clipped shape unbounded in ndc, so that case takes the tile.
 fn bool MeshPass.shadow_range_rect(&self, GpuMesh* mesh, Material* material, Bucket bucket,
 	uint offset, uint count, ShadowView* view, ShadowTile tile, ShadowRect* into)
 {
@@ -507,8 +523,16 @@ fn bool MeshPass.shadow_range_rect(&self, GpuMesh* mesh, Material* material, Buc
 	if (material.bounds > 0) local = local.grow(material.bounds);
 	for (uint n = 0; n < count; n++)
 	{
-		Instance* copy = &self.shadow_instances[bucket.first + offset + n];
-		collision::Aabb3 box = local.transform_matrix(copy.model);
+		uint at = bucket.first + offset + n;
+		Instance* copy = &self.shadow_instances[at];
+		collision::Aabb3 reach = local;
+		if (mesh.has_skin && bucket.node == NO_NODE)
+		{
+			uint slot = self.scene.draws[(sz)at].slot;
+			NodeId id = { slot, self.scene.nodes[slot].generation };
+			reach = self.scene.skinned_box(&self.assets, id, bucket.asset, local);
+		}
+		collision::Aabb3 box = reach.transform_matrix(copy.model);
 		float min_x = 1.0f;
 		float min_y = 1.0f;
 		float max_x = -1.0f;
@@ -573,15 +597,19 @@ fn bool MeshPass.dynamic_shadow_state(&self, ShadowView* view, Light* light,
 		bool end = self.shadow_range_reaches(mesh, material, bucket, tail, tail_count, &frustum, point);
 		if (!head && !end) continue;
 		found = true;
-		if (mesh.has_skin || mesh.morph_targets > 0 || bucket.node != NO_NODE || material.vertex.len > 0)
-		{
-			*deforming = true;
-			*rect = shadow_full_rect(tile);
-		}
-		else
+		bool has_rigid_rect = !mesh.has_skin && mesh.morph_targets == 0 && bucket.node == NO_NODE
+			&& material.vertex.len == 0;
+		bool has_skin_rect = mesh.has_skin && mesh.morph_targets == 0 && bucket.node == NO_NODE
+			&& material.vertex.len == 0;
+		if (!has_rigid_rect) *deforming = true;
+		if (has_rigid_rect || has_skin_rect)
 		{
 			if (head) self.shadow_range_rect(mesh, material, bucket, 0, head_count, view, tile, rect);
 			if (end) self.shadow_range_rect(mesh, material, bucket, tail, tail_count, view, tile, rect);
+		}
+		else
+		{
+			*rect = shadow_full_rect(tile);
 		}
 		hash = @hash_value(hash, bucket.asset);
 		hash = @hash_value(hash, bucket.mesh);
@@ -651,10 +679,12 @@ fn ulong? MeshPass.write_shadow_manager(&self, Gpu* gpu, uint slot)
 		selected[selected_count++] = i; parts_used += parts;
 		entries.want_light(shadow_identity(*light, i), shadow_kind(*light));
 	}
+	usz bpt = manager.atlas.bytes_per_texel();
 	for (uint s = 0; s < selected_count; s++)
 	{
 		uint i = selected[s]; Light light = self.lighting.lights[i];
-		entries.admit_light(shadow_identity(light, i), shadow_kind(light), selected_size[s]);
+		entries.admit_light(shadow_identity(light, i), shadow_kind(light), selected_size[s],
+			bytes_per_texel: bpt);
 	}
 	for (uint at = 0; at < entries.count; at++)
 	{
@@ -683,6 +713,7 @@ fn ulong? MeshPass.write_shadow_manager(&self, Gpu* gpu, uint slot)
 			view.view_projection = self.shadow_projection(*light, i, part);
 			uint signature = 2166136261u;
 			for (uint k = 0; k < 16; k++) signature = (signature ^ bitcast(view.view_projection.m[k], uint)) * 16777619u;
+			if (i == 0) signature = (signature ^ bitcast(self.shadows.min_caster_texels, uint)) * 16777619u;
 			view.invalidate(signature, self.scene.static_revision);
 			ShadowTile tile = manager.tiles[at];
 			view.atlas = { (float)tile.size / manager.atlas.width, (float)tile.size / manager.atlas.height,
@@ -768,7 +799,40 @@ fn void MeshPass.plan_shadow_manager(&self, Gpu* gpu)
 	{
 		if (catch self.shadows.build_cutout_pipeline(gpu)) self.shadows.cutout_refused = true;
 	}
-	if (statics > 0 && !changing && manager.atlas.live.image != null)
+	bool static_churning = false;
+	if (statics > 0 && !changing && movers > 0)
+	{
+		uint sun_sig = 0;
+		for (uint at = 0; at < entries.count; at++)
+		{
+			if (entries.views[at].live && manager.light_indices[at] == 0)
+			{
+				sun_sig = entries.views[at].signature;
+				break;
+			}
+		}
+		if (manager.had_static_key)
+		{
+			if (self.scene.static_revision != manager.last_static_rev || sun_sig != manager.last_sun_sig)
+			{
+				if (manager.static_churn_streak < 8) manager.static_churn_streak++;
+			}
+			else
+			{
+				manager.static_churn_streak = 0;
+			}
+		}
+		manager.last_static_rev = self.scene.static_revision;
+		manager.last_sun_sig = sun_sig;
+		manager.had_static_key = true;
+		static_churning = manager.static_churn_streak >= 2;
+	}
+	else
+	{
+		manager.static_churn_streak = 0;
+		manager.had_static_key = false;
+	}
+	if (statics > 0 && !changing && !static_churning && manager.atlas.live.image != null)
 	{
 		if (catch manager.atlas.ensure(gpu, manager.atlas.width, manager.atlas.height, true,
 			entries.budget.max_bytes))
@@ -900,8 +964,11 @@ fn void MeshPass.record_shadow_manager(&self, vk::CommandBuffer cmd)
 			manager.atlas.begin_tile(cmd, manager.tiles[at], true);
 			uint i = manager.light_indices[at];
 			Light* light = &self.lighting.lights[i];
+			float min_world = (i == 0 && self.shadows.min_caster_texels > 0.0f && self.shadows.created > 0)
+				? (self.shadows.fit_extent / (float)self.shadows.created) * self.shadows.min_caster_texels : 0.0f;
 			uint draws = self.record_casters(cmd, CASTERS_STATIC, view.view_projection,
-				shadow_kind(*light) == ShadowViewKind.POINT ? light : null, view.key.part);
+				shadow_kind(*light) == ShadowViewKind.POINT ? light : null, view.key.part,
+				cull_frustum: true, min_caster_world: min_world);
 			if (i == 0) { self.shadows.static_draws += draws; }
 			else { self.point_shadows.static_draws += draws; }
 			vk::cmdEndRendering(cmd); view.static_valid = true;
@@ -946,8 +1013,11 @@ fn void MeshPass.record_shadow_manager(&self, vk::CommandBuffer cmd)
 		}
 		manager.atlas.begin_tile_rect(cmd, manager.tiles[at], manager.update_rects[at], manager.plan == SHADOW_PLAN_FULL);
 		uint i = manager.light_indices[at]; Light* light = &self.lighting.lights[i];
+		float min_world = (i == 0 && self.shadows.min_caster_texels > 0.0f && self.shadows.created > 0)
+			? (self.shadows.fit_extent / (float)self.shadows.created) * self.shadows.min_caster_texels : 0.0f;
 		uint draws = self.record_casters(cmd, manager.plan == SHADOW_PLAN_FULL ? CASTERS_ALL : CASTERS_DYNAMIC,
-			view.view_projection, shadow_kind(*light) == ShadowViewKind.POINT ? light : null, view.key.part);
+			view.view_projection, shadow_kind(*light) == ShadowViewKind.POINT ? light : null, view.key.part,
+			cull_frustum: true, min_caster_world: min_world);
 		if (i == 0) { self.shadows.draws += draws; }
 		else { self.point_shadows.draws += draws; }
 		vk::cmdEndRendering(cmd);

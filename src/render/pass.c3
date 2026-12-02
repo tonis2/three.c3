@@ -2341,6 +2341,27 @@ fn uint MeshPass.point_shadow_signature(&self)
 	return hash;
 }
 
+fn bool MeshPass.shadow_range_big_enough(&self, GpuMesh* mesh, Bucket bucket, uint offset, uint count,
+	float min_radius)
+{
+	if (count == 0) return false;
+	if (min_radius <= 0.0f) return true;
+	float local_r = mesh.bounding_sphere[3];
+	if (local_r <= 0.0f) local_r = mesh.bounds.extent().length();
+	if (local_r <= 0.0f) return true;
+	float min_scale = min_radius / local_r;
+	float min_scale_sq = min_scale * min_scale;
+	for (uint n = 0; n < count; n++)
+	{
+		Instance* copy = &self.shadow_instances[bucket.first + offset + n];
+		float sx2 = copy.model.m[0] * copy.model.m[0] + copy.model.m[1] * copy.model.m[1] + copy.model.m[2] * copy.model.m[2];
+		float sy2 = copy.model.m[4] * copy.model.m[4] + copy.model.m[5] * copy.model.m[5] + copy.model.m[6] * copy.model.m[6];
+		float sz2 = copy.model.m[8] * copy.model.m[8] + copy.model.m[9] * copy.model.m[9] + copy.model.m[10] * copy.model.m[10];
+		if (math::max(sx2, math::max(sy2, sz2)) >= min_scale_sq) return true;
+	}
+	return false;
+}
+
 <*
  Draws one half of the casters, or both, into whatever depth attachment is open.
 
@@ -2348,18 +2369,25 @@ fn uint MeshPass.point_shadow_signature(&self)
  @param plain : "The pipeline to draw with instead of the shadow map's, or null"
  @param cutout : "The same for alpha-tested casters"
  @param view_cameras : "Each view draws with its own frame block's camera rather than projection"
+ @param cull_frustum : "Cull caster ranges against the projection frustum"
+ @param min_caster_world : "Minimum world bounding radius for rigid casters (0 disables)"
  @return `How many draw calls were recorded, which is what stats() reports.`
 *>
 fn uint MeshPass.record_casters(&self, vk::CommandBuffer cmd, uint which,
 	Matrix4f projection = self.shadows.light_view_projection, Light* point = null, uint point_face = 0,
 	MeshPipeline* plain = null, MeshPipeline* cutout = null,
-	MeshPipeline* plain_rigid = null, MeshPipeline* cutout_rigid = null, bool view_cameras = false)
+	MeshPipeline* plain_rigid = null, MeshPipeline* cutout_rigid = null, bool view_cameras = false,
+	bool cull_frustum = false, float min_caster_world = 0.0f)
 {
 	vk::Pipeline bound = (vk::Pipeline)null;
 	DrawState state;
 	uint recorded = 0;
-	Frustum point_frustum;
-	if (point != null) point_frustum = frustum_of(point_shadow_matrix(*point, point_face));
+	bool test_frustum = point != null || cull_frustum;
+	Frustum shadow_frustum;
+	if (test_frustum)
+	{
+		shadow_frustum = frustum_of(point != null ? point_shadow_matrix(*point, point_face) : projection);
+	}
 
 	foreach (i, bucket : self.scene.buckets)
 	{
@@ -2373,13 +2401,17 @@ fn uint MeshPass.record_casters(&self, vk::CommandBuffer cmd, uint which,
 		if (which == CASTERS_VISIBLE && material.vertex.len > 0) continue;
 
 		bool rigid = !mesh.has_skin && mesh.morph_targets == 0;
+		bool preskinned = !rigid && i < self.posed_offsets.len() && self.posed_offsets[i] != NOT_PRESKINNED;
+		bool size_check = min_caster_world > 0.0f && rigid && material.vertex.len == 0 && bucket.node == NO_NODE;
 		MeshPipeline* solid = plain != null
 			? (rigid && plain_rigid != null ? plain_rigid : plain)
-			: (rigid ? &self.shadows.rigid_pipeline : &self.shadows.pipeline);
+			: (rigid ? &self.shadows.rigid_pipeline
+				: (preskinned ? &self.shadows.preskinned_pipeline : &self.shadows.pipeline));
 		MeshPipeline* cut = plain != null
 			? (rigid && cutout_rigid != null ? cutout_rigid : cutout)
 			: (self.shadows.cutout_ready
-				? (rigid ? &self.shadows.rigid_cutout_pipeline : &self.shadows.cutout_pipeline) : null);
+				? (rigid ? &self.shadows.rigid_cutout_pipeline
+					: (preskinned ? &self.shadows.preskinned_cutout_pipeline : &self.shadows.cutout_pipeline)) : null);
 		MeshPipeline* pipeline = cut != null && material.alpha_test > 0.0f ? cut : solid;
 
 		if (pipeline.handle != bound)
@@ -2388,6 +2420,7 @@ fn uint MeshPass.record_casters(&self, vk::CommandBuffer cmd, uint which,
 			self.assets.bind_texture_table(cmd, pipeline.layout);
 			bound = pipeline.handle;
 		}
+		if (plain == null) state.cull_mode(cmd, material.cull);
 
 		uint tail_at = bucket.static_first + bucket.static_count;
 		switch (which)
@@ -2396,13 +2429,17 @@ fn uint MeshPass.record_casters(&self, vk::CommandBuffer cmd, uint which,
 				recorded += self.draw_casters(cmd, pipeline, mesh, bucket, at, 0, bucket.visible, projection,
 					view_cameras: view_cameras, state: &state);
 			case CASTERS_ALL:
-				if (point == null || self.shadow_range_reaches(mesh, material, bucket, 0, bucket.count, &point_frustum, point))
+				if ((!size_check || self.shadow_range_big_enough(mesh, bucket, 0, bucket.count, min_caster_world))
+					&& (!test_frustum || self.shadow_range_reaches(mesh, material, bucket, 0, bucket.count,
+						&shadow_frustum, point)))
 				{
 					recorded += self.draw_casters(cmd, pipeline, mesh, bucket, at, 0, bucket.count, projection, state: &state);
 				}
 			case CASTERS_STATIC:
-				if (point == null || self.shadow_range_reaches(mesh, material, bucket,
-					bucket.static_first, bucket.static_count, &point_frustum, point))
+				if ((!size_check || self.shadow_range_big_enough(mesh, bucket, bucket.static_first, bucket.static_count,
+						min_caster_world))
+					&& (!test_frustum || self.shadow_range_reaches(mesh, material, bucket,
+						bucket.static_first, bucket.static_count, &shadow_frustum, point)))
 				{
 					recorded += self.draw_casters(
 						cmd, pipeline, mesh, bucket, at, bucket.static_first, bucket.static_count, projection, state: &state
@@ -2411,19 +2448,25 @@ fn uint MeshPass.record_casters(&self, vk::CommandBuffer cmd, uint which,
 			case CASTERS_DYNAMIC:
 				if (bucket.static_count == 0)
 				{
-					if (point == null || self.shadow_range_reaches(mesh, material, bucket, 0, bucket.count, &point_frustum, point))
+					if ((!size_check || self.shadow_range_big_enough(mesh, bucket, 0, bucket.count, min_caster_world))
+						&& (!test_frustum || self.shadow_range_reaches(mesh, material, bucket, 0, bucket.count,
+							&shadow_frustum, point)))
 					{
 						recorded += self.draw_casters(cmd, pipeline, mesh, bucket, at, 0, bucket.count, projection, state: &state);
 					}
 				}
 				else
 				{
-					if (point == null || self.shadow_range_reaches(mesh, material, bucket, 0, bucket.static_first, &point_frustum, point))
+					if ((!size_check || self.shadow_range_big_enough(mesh, bucket, 0, bucket.static_first, min_caster_world))
+						&& (!test_frustum || self.shadow_range_reaches(mesh, material, bucket, 0, bucket.static_first,
+							&shadow_frustum, point)))
 					{
 						recorded += self.draw_casters(cmd, pipeline, mesh, bucket, at, 0, bucket.static_first, projection, state: &state);
 					}
-					if (point == null || self.shadow_range_reaches(mesh, material, bucket, tail_at,
-						bucket.count - tail_at, &point_frustum, point))
+					if ((!size_check || self.shadow_range_big_enough(mesh, bucket, tail_at, bucket.count - tail_at,
+							min_caster_world))
+						&& (!test_frustum || self.shadow_range_reaches(mesh, material, bucket, tail_at,
+							bucket.count - tail_at, &shadow_frustum, point)))
 					{
 						recorded += self.draw_casters(cmd, pipeline, mesh, bucket, at, tail_at, bucket.count - tail_at, projection, state: &state);
 					}
@@ -3612,7 +3655,8 @@ fn void? MeshPass.skin(&self, Gpu* gpu, vk::CommandBuffer cmd, uint slot)
 			continue;
 		}
 		GpuMesh* mesh = self.assets.mesh(bucket.asset, bucket.mesh);
-		Asset* owner = self.assets.slot(bucket.asset);
+		AssetId pose_id = bucket.pose_asset.is_set() ? bucket.pose_asset : bucket.asset;
+		Asset* owner = self.assets.slot(pose_id);
 		if (mesh == null || !mesh.has_skin || mesh.vertex_count == 0
 			|| bucket.count == 0 || bucket.count > 65535
 			|| owner == null || owner.poses.buffer == null)

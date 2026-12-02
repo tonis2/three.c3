@@ -25,9 +25,12 @@ struct ShadowAtlas
 	bool initialized;
 	bool static_initialized;
 	bool static_target;
+	// Prefer 16-bit depth (`FORMAT_D16_UNORM`) when supported by the device.
+	bool prefer_d16;
 }
 
 fn usz ShadowAtlas.bytes(&self) => (usz)(self.live.memory.size + self.statics.memory.size);
+fn usz ShadowAtlas.bytes_per_texel(&self) => self.format == FORMAT_D16_UNORM ? 2 : 4;
 
 const vk::ImageUsageFlags SHADOW_ATLAS_USAGE = IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | IMAGE_USAGE_SAMPLED_BIT
 	| IMAGE_USAGE_TRANSFER_SRC_BIT | IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -49,7 +52,17 @@ fn void ShadowAtlas.pick_format(&self, Gpu* gpu)
 	if (self.format != FORMAT_UNDEFINED) return;
 	vk::FormatFeatureFlags wanted = FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | FORMAT_FEATURE_SAMPLED_IMAGE_BIT
 		| FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-	self.format = vk::findDepthFormat(features: wanted, device: gpu.pdevice);
+	if (self.prefer_d16)
+	{
+		vk::Format[4] d16_first = {
+			FORMAT_D16_UNORM, FORMAT_D32_SFLOAT, FORMAT_D32_SFLOAT_S8_UINT, FORMAT_D24_UNORM_S8_UINT,
+		};
+		self.format = vk::findDepthFormat(formats: d16_first[..], features: wanted, device: gpu.pdevice);
+	}
+	else
+	{
+		self.format = vk::findDepthFormat(features: wanted, device: gpu.pdevice);
+	}
 }
 
 <*

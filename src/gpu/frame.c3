@@ -419,6 +419,7 @@ fn void Renderer.apply_profile(&self, RenderProfile profile)
 	self.profile = profile;
 	self.pass.prepass.enabled = profile.depth_prepass;
 	self.pass.one_tap_shadows = profile.shadow_filter == ShadowFilter.ONE_TAP;
+	self.pass.shadow_manager.atlas.prefer_d16 = profile.shadow_d16;
 	self.pass.compute_skin = profile.compute_skin;
 	self.scene_cache_disabled = !profile.scene_cache;
 	self.headset_density = profile.headset_density;

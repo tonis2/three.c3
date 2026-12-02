@@ -226,6 +226,8 @@ fn void? JsRuntime.bind_scene_verbs(&self, js::Value host)
 	// Shadows and the renderer's switches
 	self.js.@bind(host, "shadowGet", &js_shadow_get, self)!;
 	self.js.@bind(host, "shadowSet", &js_shadow_set, self)!;
+	self.js.@bind(host, "shadowFocusGet", &js_shadow_focus_get, self)!;
+	self.js.@bind(host, "shadowFocusSet", &js_shadow_focus_set, self)!;
 	self.js.@bind(host, "pointShadowGet", &js_point_shadow_get, self)!;
 	self.js.@bind(host, "pointShadowSet", &js_point_shadow_set, self)!;
 	self.js.@bind(host, "shadowBudgetGet", &js_shadow_budget_get, self)!;
@@ -2946,6 +2948,34 @@ fn js::Value? js_shadow_get(JsRuntime* self)
 }
 
 <*
+ `shadowFocusGet()` — explicit sun shadow focus sphere and size cull threshold as
+ `[cx, cy, cz, radius, minCasterTexels]`.
+
+ @return? js::THREW
+*>
+fn js::Value? js_shadow_focus_get(JsRuntime* self)
+{
+	ShadowMap* shadows = &self.pass.shadows;
+	return self.js.numbers({
+		(double)shadows.focus_center.x, (double)shadows.focus_center.y, (double)shadows.focus_center.z,
+		(double)shadows.focus_radius, (double)shadows.min_caster_texels,
+	});
+}
+
+<*
+ `shadowFocusSet(cx, cy, cz, radius, minCasterTexels)` — sets explicit sun shadow
+ focus sphere (radius <= 0 clears it) and minimum rigid caster radius in texels.
+*>
+fn void js_shadow_focus_set(JsRuntime* self, float cx, float cy, float cz, float radius, float min_texels)
+{
+	ShadowSettings settings = self.pass.shadows.settings;
+	settings.focus_center = { cx, cy, cz };
+	settings.focus_radius = radius > 0.0f && math::is_finite(radius) ? radius : 0.0f;
+	settings.min_caster_texels = min_texels > 0.0f && math::is_finite(min_texels) ? min_texels : 0.0f;
+	self.set_shadow(settings);
+}
+
+<*
  `pointShadowGet()` — the local lights' shadow settings, as
  `[enabled, size, bias, intensity, maxLocal]`, the argument list of
  `pointShadowSet`.
@@ -3332,7 +3362,7 @@ fn void say_shadow_size(uint was, uint now) @local
 *>
 fn void js_shadow_set(JsRuntime* self, float enabled, float size, float bias, float intensity, float reach, float follow)
 {
-	ShadowSettings settings;
+	ShadowSettings settings = self.pass.shadows.settings;
 	settings.enabled = enabled != 0.0f;
 
 	uint rounded = shadow_tile_size(size, SHADOW_MAX_SIZE);

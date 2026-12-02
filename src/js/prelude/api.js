@@ -471,6 +471,31 @@ Object.defineProperties(light, {
 				patchHost(H.shadowGet, H.shadowSet, 5, v ? 1 : 0);
 			},
 
+			// Explicit world-space focus sphere `{ center: [x, y, z], radius }` overriding
+			// `follow` and `distance`. `null` clears it back to camera/scene fitting.
+			get focus() {
+				const [cx, cy, cz, r] = H.shadowFocusGet();
+				return r > 0 ? { center: [cx, cy, cz], radius: r } : null;
+			},
+			set focus(v) {
+				const [, , , , minTexels] = H.shadowFocusGet();
+				if (v == null || v === false) {
+					H.shadowFocusSet(0, 0, 0, 0, minTexels);
+					return;
+				}
+				if (typeof v !== 'object' || !Array.isArray(v.center) || v.center.length < 3) {
+					throw new TypeError('three.light.shadow.focus wants { center: [x, y, z], radius } or null');
+				}
+				H.shadowFocusSet(+v.center[0], +v.center[1], +v.center[2], +(v.radius ?? 0), minTexels);
+			},
+
+			// Minimum rigid caster bounding radius in shadow texels (0 disables size culling).
+			get minCasterTexels() { return H.shadowFocusGet()[4]; },
+			set minCasterTexels(v) {
+				const [cx, cy, cz, r] = H.shadowFocusGet();
+				H.shadowFocusSet(cx, cy, cz, r, +v);
+			},
+
 			// Where the map actually landed last frame, read-only.
 			//
 			// Six numbers instead of an inset picture of the depth
@@ -525,6 +550,19 @@ Object.defineProperties(light, {
 				('distance' in v ? +v.distance : distance),
 				('follow' in v ? (v.follow ? 1 : 0) : follow),
 			);
+			if ('focus' in v || 'minCasterTexels' in v) {
+				let [cx, cy, cz, r, minTexels] = H.shadowFocusGet();
+				if ('focus' in v) {
+					if (v.focus == null || v.focus === false) { cx = 0; cy = 0; cz = 0; r = 0; }
+					else if (typeof v.focus === 'object' && Array.isArray(v.focus.center) && v.focus.center.length >= 3) {
+						cx = +v.focus.center[0]; cy = +v.focus.center[1]; cz = +v.focus.center[2]; r = +(v.focus.radius ?? 0);
+					} else {
+						throw new TypeError('three.light.shadow.focus wants { center: [x, y, z], radius } or null');
+					}
+				}
+				if ('minCasterTexels' in v) minTexels = +v.minCasterTexels;
+				H.shadowFocusSet(cx, cy, cz, r, minTexels);
+			}
 		},
 	},
 });

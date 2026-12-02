@@ -3039,6 +3039,50 @@ fn void a_crowd_wearing_a_follower_garment_batches_into_one_draw_call() @test
 }
 
 <*
+ A zero-animation garment `.glb` attached via `followRig` borrows its target's
+ baked pose asset and still routes through auto compute skinning when shadows
+ or multiview are active.
+*>
+fn void auto_compute_skin_routes_zero_animation_follow_rig_garment() @test
+{
+	String garment_path = "build/test-follow-compute-skin.glb";
+	write_garment_fixture(garment_path, reversed: false);
+	defer (void)file::delete(garment_path);
+
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::ComputeSkinMode was_mode = renderer.pass.compute_skin;
+		bool was_shadows = renderer.pass.shadows.settings.enabled;
+		defer
+		{
+			renderer.pass.compute_skin = was_mode;
+			renderer.pass.shadows.settings.enabled = was_shadows;
+		}
+
+		three::Scene* scene = renderer.pass.scene;
+		three::AssetId base_id = renderer.pass.assets.load(&renderer.gpu, FIXTURE)!!;
+		three::AssetId garment_id = renderer.pass.assets.load(&renderer.gpu, garment_path)!!;
+
+		three::NodeId base_root = scene.instantiate(base_id);
+		three::NodeId garment_root = scene.instantiate(garment_id);
+		scene.set_visible(node_at(scene, base_root, "Character"), false);
+		scene.set_visible(node_at(scene, base_root, "Prop"), false);
+		scene.set_visible(node_at(scene, garment_root, "Prop"), false);
+		scene.play(base_root, "Bend", loop: false, speed: 1.0f, time: 1.0f);
+		test::@check(scene.attach_follower(node_at(scene, garment_root, "Character"), base_root),
+			"follower attached");
+
+		renderer.pass.frame_camera();
+		renderer.pass.compute_skin = AUTO;
+		renderer.pass.shadows.settings.enabled = true;
+		renderer.capture()!!.free();
+
+		test::@check(posed_region(renderer).bytes > 0,
+			"zero-animation followRig garment was compute-skinned under AUTO");
+	};
+}
+
+<*
  Removing the target character automatically sweeps its rig followers and
  restores surviving garments to their own rest pose without dangling assets.
 *>

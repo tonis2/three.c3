@@ -80,6 +80,8 @@ struct RenderProfile
 	XrLayerFilter xr_layer_filter;
 	bool depth_prepass;
 	ShadowFilter shadow_filter;
+	// Prefer 16-bit depth (`FORMAT_D16_UNORM`) for the shadow atlas (halves bandwidth and L2 footprint).
+	bool shadow_d16;
 	DirectEyesMode direct_eyes;
 	ComputeSkinMode compute_skin;
 	// Whether identical desktop frames may be skipped via `picture_key`.
@@ -112,6 +114,7 @@ const String[*] PROFILE_OVERRIDE_KEYS = {
 	"direct_eyes",
 	"prepass",
 	"shadow_filter",
+	"shadow_d16",
 	"foveation",
 	"scene_cache",
 	"frame_skip",
@@ -142,6 +145,7 @@ fn RenderProfile render_profile(RenderPreset preset)
 				.xr_layer_filter = NONE,
 				.depth_prepass = true,
 				.shadow_filter = FOUR_TAP,
+				.shadow_d16 = false,
 				.direct_eyes = AUTO,
 				.compute_skin = MANUAL,
 				.frame_skip = true,
@@ -163,6 +167,7 @@ fn RenderProfile render_profile(RenderPreset preset)
 				.xr_layer_filter = NONE,
 				.depth_prepass = false,
 				.shadow_filter = FOUR_TAP,
+				.shadow_d16 = false,
 				.direct_eyes = AUTO,
 				.compute_skin = AUTO,
 				.frame_skip = false,
@@ -184,6 +189,7 @@ fn RenderProfile render_profile(RenderPreset preset)
 				.xr_layer_filter = SUPER,
 				.depth_prepass = false,
 				.shadow_filter = ONE_TAP,
+				.shadow_d16 = true,
 				.direct_eyes = AUTO,
 				.compute_skin = AUTO,
 				.frame_skip = false,
@@ -340,6 +346,15 @@ fn bool RenderProfile.apply_override(&self, String key, String raw_value)
 					return false;
 			}
 
+		case "shadow_d16":
+			if (try on = parse_bool_override(v))
+			{
+				self.shadow_d16 = on;
+				return true;
+			}
+			io::eprintfn("profile: shadow_d16=%s is invalid (expected 0 or 1)", v);
+			return false;
+
 		case "foveation":
 			foreach (level : Foveation::values)
 			{
@@ -487,13 +502,14 @@ fn void RenderProfile.report(&self, Gpu* gpu, Target* target)
 {
 	bool direct = self.wants_direct_eyes(gpu, target);
 	io::printfn(
-		"profile: %s (%s) | %d view(s), %dx msaa, prepass=%s, shadow=%s, direct_eyes=%s (%s), compute_skin=%s, foveation=%s, cache=%s, skip=%s, lazy_post=%s, dyn_res=%s",
+		"profile: %s (%s) | %d view(s), %dx msaa, prepass=%s, shadow=%s/%s, direct_eyes=%s (%s), compute_skin=%s, foveation=%s, cache=%s, skip=%s, lazy_post=%s, dyn_res=%s",
 		self.preset.name,
 		gpu.limits.is_tiler ? "tiler" : "desktop-gpu",
 		target.views,
 		(uint)target.samples,
 		self.depth_prepass ? "on" : "off",
 		self.shadow_filter.name,
+		self.shadow_d16 ? "d16" : "d32",
 		self.direct_eyes.name,
 		direct ? "direct" : "chain",
 		self.compute_skin.name,

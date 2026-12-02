@@ -3588,3 +3588,190 @@ fn void an_area_shadow_has_a_continuous_edge() @test
 			"the area shadow edge resolves only %d interior visibility levels", interior);
 	};
 }
+
+<*
+ An explicit `three.light.shadow.focus` sphere locks the sun shadow box tightly
+ regardless of camera movement, survives unrelated shadow setting writes, and
+ clears cleanly with `null`.
+*>
+fn void explicit_shadow_focus_locks_extent_and_survives_camera_turns() @test
+{
+	@with_js(; three::JsRuntime* run, three::Renderer* renderer)
+	{
+		three::RunResult built = run.run(`
+			const scene = new three.Scene(); three.scene = scene;
+			const ground = new three.Mesh(new three.PlaneGeometry(40, 40),
+				new three.MeshLambertMaterial({ color: 0x909090 }));
+			ground.rotation.x = -Math.PI / 2; scene.add(ground);
+			const box = new three.Mesh(new three.BoxGeometry(1, 2, 1), new three.MeshLambertMaterial());
+			box.position.set(0, 1, 0); scene.add(box);
+			three.light.set([0.4, 0.85, 0.3], 0.2);
+			three.light.shadow = { enabled: true, size: 1024, focus: { center: [0, 0, 0], radius: 3 } };
+			three.camera.lookAt(0, 0, 0); three.camera.orbit(0, 45, 18);
+		`);
+		defer built.free();
+		test::@check(built.ok, "focus scene built: %s", built.error);
+
+		renderer.capture()!!.free();
+		float extent_a = renderer.pass.shadows.fit_extent;
+		test::@check(math::abs(extent_a - 6.0f) < 0.05f,
+			"explicit focus radius 3 gives ~6.0 extent, got %f", extent_a);
+
+		// Turning the camera and changing bias must keep the focus sphere intact.
+		three::RunResult moved = run.run(`
+			three.camera.orbit(110, 30, 22);
+			three.light.shadow.bias = 0.001;
+			return three.light.shadow.focus;
+		`);
+		defer moved.free();
+		test::@check(moved.ok, "camera turn + bias ran: %s", moved.error);
+		test::@check(moved.value.contains(`"radius":3`), "focus persisted across shadow.bias write: %s", moved.value);
+
+		renderer.capture()!!.free();
+		float extent_b = renderer.pass.shadows.fit_extent;
+		test::@check(math::abs(extent_b - extent_a) < 1e-4f,
+			"explicit focus extent held across camera orbit: %f vs %f", extent_b, extent_a);
+
+		three::RunResult cleared = run.run(`three.light.shadow.focus = null; return String(three.light.shadow.focus);`);
+		defer cleared.free();
+		test::@check(cleared.ok && cleared.value == `"null"`, "focus cleared cleanly: %s", cleared.value);
+	};
+}
+
+<*
+ `three.light.shadow.minCasterTexels` skips rigid buckets whose scaled bounding
+ radius falls below the threshold while still drawing larger casters.
+*>
+fn void min_caster_texels_culls_tiny_rigid_casters() @test
+{
+	@with_js(; three::JsRuntime* run, three::Renderer* renderer)
+	{
+		three::RunResult built = run.run(`
+			const scene = new three.Scene(); three.scene = scene;
+			const ground = new three.Mesh(new three.PlaneGeometry(20, 20),
+				new three.MeshLambertMaterial({ color: 0x909090, castShadow: false }));
+			ground.rotation.x = -Math.PI / 2; scene.add(ground);
+			const big = new three.Mesh(new three.BoxGeometry(2, 2, 2), new three.MeshLambertMaterial());
+			big.position.set(0, 1, 0); scene.add(big);
+			const tiny = new three.Mesh(new three.BoxGeometry(0.02, 0.02, 0.02), new three.MeshLambertMaterial());
+			tiny.position.set(2, 0.01, 0); scene.add(tiny);
+			three.light.set([0.3, 0.9, 0.3], 0.2);
+			three.light.shadow = { enabled: true, size: 512, focus: { center: [0, 0, 0], radius: 8 } };
+			three.camera.lookAt(0, 0, 0); three.camera.orbit(0, 45, 14);
+		`);
+		defer built.free();
+		test::@check(built.ok, "size cull scene built: %s", built.error);
+
+		renderer.capture()!!.free();
+		uint draws_all = renderer.pass.shadows.draws;
+		test::@check(draws_all == 2, "both big and tiny boxes draw without threshold, got %d", draws_all);
+
+		three::RunResult culled = run.run(`three.light.shadow.minCasterTexels = 2.0;`);
+		defer culled.free();
+		test::@check(culled.ok, "minCasterTexels set: %s", culled.error);
+
+		renderer.capture()!!.free();
+		uint draws_filtered = renderer.pass.shadows.draws;
+		test::@check(draws_filtered == 1, "tiny sub-texel box skipped, leaving 1 caster draw, got %d", draws_filtered);
+	};
+}
+
+<*
+ Preferring 16-bit depth (`prefer_d16`) allocates a D16 shadow atlas when
+ supported, halving shadow memory while still darkening shadowed ground.
+*>
+fn void d16_shadow_profile_halves_atlas_memory() @test
+{
+	@with_js(; three::JsRuntime* run, three::Renderer* renderer)
+	{
+		renderer.pass.shadow_manager.atlas.prefer_d16 = true;
+		three::RunResult built = run.run(`
+			const scene = new three.Scene(); three.scene = scene;
+			const ground = new three.Mesh(new three.PlaneGeometry(12, 12),
+				new three.MeshLambertMaterial({ color: 0x909090, castShadow: false }));
+			ground.rotation.x = -Math.PI / 2; scene.add(ground);
+			const post = new three.Mesh(new three.BoxGeometry(2, 3, 2), new three.MeshLambertMaterial());
+			post.position.set(0, 1.5, 0); scene.add(post);
+			three.light.set([0.4, 0.85, 0.3], 0.15);
+			three.light.shadow = { enabled: true, size: 1024, focus: { center: [0, 0, 0], radius: 6 } };
+			three.camera.lookAt(0, 0, 0); three.camera.orbit(0, 50, 10);
+		`);
+		defer built.free();
+		test::@check(built.ok, "d16 scene built: %s", built.error);
+
+		image::Image shadowed = renderer.capture()!!;
+		defer shadowed.free();
+
+		test::@check(renderer.pass.shadow_manager.atlas.bytes_per_texel() == 2,
+			"shadow atlas picked 16-bit depth (2 bytes/texel), got %d",
+			renderer.pass.shadow_manager.atlas.bytes_per_texel());
+		test::@check(renderer.pass.shadow_manager.atlas.bytes() <= 3 * 1024 * 1024,
+			"1024x1024 D16 shadow atlas stayed <= 3 MB, got %d", renderer.pass.shadow_manager.atlas.bytes());
+
+		// Also verify the shadow actually darkened the ground next to the post.
+		three::RunResult off = run.run(`three.light.shadow.enabled = false;`);
+		defer off.free();
+		image::Image unshadowed = renderer.capture()!!;
+		defer unshadowed.free();
+		uint darkened = 0;
+		for (uint y = 0; y < shadowed.height; y++)
+		{
+			for (uint x = 0; x < shadowed.width; x++)
+			{
+				if (luma_at(&unshadowed, x, y) > luma_at(&shadowed, x, y) + 20) darkened++;
+			}
+		}
+		test::@check(darkened > 200, "D16 shadow map darkened ground (%d pixels)", darkened);
+	};
+}
+
+<*
+ Moving a static group on consecutive frames debounces into single-pass FULL
+ (avoiding static-cache copy churn while panning) and re-engages COMBINED once
+ the group holds still.
+*>
+fn void pan_debounce_switches_to_full_while_static_group_moves_then_recaches() @test
+{
+	@with_js(; three::JsRuntime* run, three::Renderer* renderer)
+	{
+		three::RunResult built = run.run(`
+			const scene = new three.Scene(); three.scene = scene;
+			globalThis.worldRoot = new three.Group();
+			scene.add(worldRoot);
+			const house = new three.Mesh(new three.BoxGeometry(2, 2, 2), new three.MeshLambertMaterial());
+			house.position.set(0, 1, 0); house.static = true; worldRoot.add(house);
+			globalThis.mover = new three.Mesh(new three.BoxGeometry(0.6, 1.2, 0.6), new three.MeshLambertMaterial());
+			mover.position.set(2, 0.6, 0); worldRoot.add(mover);
+			three.light.set([0.3, 0.9, 0.3], 0.2);
+			three.light.shadow = { enabled: true, size: 512, focus: { center: [0, 0, 0], radius: 6 } };
+			three.camera.lookAt(0, 0, 0); three.camera.orbit(0, 45, 12);
+		`);
+		defer built.free();
+		test::@check(built.ok, "debounce scene built: %s", built.error);
+
+		// Frame 1: builds COMBINED static cache.
+		renderer.capture()!!.free();
+		test::@check(renderer.pass.shadow_manager.plan == three::SHADOW_PLAN_COMBINED,
+			"initial frame uses COMBINED plan");
+
+		// Two consecutive panning frames trigger debounce -> single-pass FULL (0 copied texels).
+		run.run(`worldRoot.position.x = 0.2;`).free();
+		renderer.capture()!!.free();
+		run.run(`worldRoot.position.x = 0.4;`).free();
+		renderer.capture()!!.free();
+		test::@check(renderer.pass.shadow_manager.plan == three::SHADOW_PLAN_FULL,
+			"consecutive pan frames debounced to FULL, got plan %d", renderer.pass.shadow_manager.plan);
+		test::@check(renderer.pass.shadow_manager.copied_texels == 0,
+			"debounced FULL frame skipped static copy");
+
+		// Holding still re-engages COMBINED and caches static casters again.
+		run.run(`mover.position.z = 0.3;`).free();
+		renderer.capture()!!.free();
+		test::@check(renderer.pass.shadow_manager.plan == three::SHADOW_PLAN_COMBINED,
+			"settled frame re-engaged COMBINED, got plan %d", renderer.pass.shadow_manager.plan);
+		renderer.capture()!!.free();
+		test::@check(renderer.pass.shadows.static_draws == 0,
+			"settled frame reused static shadow cache (0 static draws), got %d",
+			renderer.pass.shadows.static_draws);
+	};
+}

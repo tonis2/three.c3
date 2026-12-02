@@ -490,6 +490,14 @@ struct ShadowSettings
 	 how big the level is and on whether the camera moves, so the scene chooses.
 	*>
 	bool follow;
+
+	// Explicit world-space focus sphere `{ focus_center, focus_radius }`. When `focus_radius > 0`,
+	// locks the sun shadow box tightly to that sphere instead of tracking camera view_sphere.
+	Vec3 focus_center;
+	float focus_radius;
+
+	// Minimum rigid caster bounding radius in shadow texels (0 disables size culling).
+	float min_caster_texels;
 }
 
 // The settings a shadow map starts on, and the ones a fresh `Scene` carries.
@@ -600,6 +608,7 @@ struct ShadowMap
 	// shadows are switched on and kept until the pass is freed.
 	MeshPipeline pipeline;
 	MeshPipeline rigid_pipeline;
+	MeshPipeline preskinned_pipeline;
 	bool pipeline_ready;
 
 	<*
@@ -618,6 +627,7 @@ struct ShadowMap
 	*>
 	MeshPipeline cutout_pipeline;
 	MeshPipeline rigid_cutout_pipeline;
+	MeshPipeline preskinned_cutout_pipeline;
 	bool cutout_ready;
 	// Set when the cut-out shader would not compile, so the diagnostic is one
 	// sentence and not one per frame. Cut-out casters then draw as whole quads,
@@ -679,7 +689,8 @@ fn void? ShadowMap.build_pipeline(&self, Gpu* gpu)
 {
 	if (self.pipeline_ready) return;
 
-	build_depth_pipeline(gpu, &self.pipeline, self.format, rigid_pipeline: &self.rigid_pipeline)!;
+	build_depth_pipeline(gpu, &self.pipeline, self.format, dynamic_cull: true,
+		rigid_pipeline: &self.rigid_pipeline, preskinned_pipeline: &self.preskinned_pipeline)!;
 	self.pipeline_ready = true;
 }
 
@@ -708,8 +719,8 @@ fn void? ShadowMap.build_cutout_pipeline(&self, Gpu* gpu)
 {
 	if (self.cutout_ready) return;
 
-	build_depth_pipeline(gpu, &self.cutout_pipeline, self.format, cutout: true,
-		rigid_pipeline: &self.rigid_cutout_pipeline)!;
+	build_depth_pipeline(gpu, &self.cutout_pipeline, self.format, cutout: true, dynamic_cull: true,
+		rigid_pipeline: &self.rigid_cutout_pipeline, preskinned_pipeline: &self.preskinned_cutout_pipeline)!;
 	self.cutout_ready = true;
 }
 
@@ -1057,12 +1068,14 @@ fn void ShadowMap.free(&self, Gpu* gpu)
 	{
 		self.pipeline.free(gpu);
 		self.rigid_pipeline.free(gpu);
+		self.preskinned_pipeline.free(gpu);
 	}
 	self.pipeline_ready = false;
 	if (self.cutout_ready)
 	{
 		self.cutout_pipeline.free(gpu);
 		self.rigid_cutout_pipeline.free(gpu);
+		self.preskinned_cutout_pipeline.free(gpu);
 	}
 	self.cutout_ready = false;
 	self.cutout_refused = false;

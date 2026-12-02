@@ -2042,7 +2042,7 @@ fn MeshPipeline? MeshPipeline.init_post_compute(&self, Gpu* gpu, ShaderModule* m
 fn MeshPipeline? MeshPipeline.init_shadow(&self, Gpu* gpu, ShaderModule* mod, vk::Format depth_format,
 	ShaderEntry[] entries = SHADOW_ENTRIES[..], bool dynamic_cull = false, bool density_map = false,
 	uint view_mask = 0, vk::Format color = FORMAT_UNDEFINED, vk::SampleCountFlagBits samples = SAMPLE_COUNT_1_BIT,
-	bool rigid = false)
+	bool rigid = false, bool preskinned = false)
 {
 	// The list is both the contract the module is held to and the names its
 	// stages are created under: one place, so the pipeline cannot check for one
@@ -2065,19 +2065,19 @@ fn MeshPipeline? MeshPipeline.init_shadow(&self, Gpu* gpu, ShaderModule* mod, vk
 		.setMod(module_handle)
 		.setName(cutout ? entries[1].name : entries[0].name), };
 
-	uint pose_off = 0;
-	vk::SpecializationMapEntry pose_entry = {
-		.constantID = POSE_VERTICES_SPEC_ID,
+	uint spec_off = 0;
+	vk::SpecializationMapEntry spec_entry = {
+		.constantID = rigid ? POSE_VERTICES_SPEC_ID : VERTEX_SKIN_SPEC_ID,
 		.offset = 0,
 		.size = uint::size,
 	};
-	vk::SpecializationInfo pose_spec = {
+	vk::SpecializationInfo spec_info = {
 		.mapEntryCount = 1,
-		.pMapEntries = &pose_entry,
+		.pMapEntries = &spec_entry,
 		.dataSize = uint::size,
-		.pData = &pose_off,
+		.pData = &spec_off,
 	};
-	if (rigid) stages[0].pSpecializationInfo = &pose_spec;
+	if (rigid || preskinned) stages[0].pSpecializationInfo = &spec_info;
 
 	// Depth alone. `setColorAttachmentFormats` is not called rather than being
 	// called with an empty slice, for the reason `init_post` leaves the depth

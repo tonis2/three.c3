@@ -61,12 +61,13 @@ struct DepthPrepass
  @param dynamic_cull : `Honour the material's own side per draw. The prepass needs it; the shadow map deliberately does not.`
  @param samples : "The rendering's samples per pixel"
  @param rigid_pipeline : "Optional rigid variant (POSE_VERTICES = false) built from the same module"
+ @param preskinned_pipeline : "Optional preskinned variant (VERTEX_SKIN = false) built from the same module"
  @return ? SHADER_MISSING_ENTRY_POINT : `The shader would not compile. The diagnostic is printed.`
 *>
 fn void? build_depth_pipeline(Gpu* gpu, MeshPipeline* pipeline, vk::Format format,
 	bool cutout = false, bool dynamic_cull = false, bool density_map = false, uint view_mask = 0,
 	vk::Format color = FORMAT_UNDEFINED, vk::SampleCountFlagBits samples = SAMPLE_COUNT_1_BIT,
-	MeshPipeline* rigid_pipeline = null)
+	MeshPipeline* rigid_pipeline = null, MeshPipeline* preskinned_pipeline = null)
 {
 	ShaderPass pass = cutout ? ShaderPass.SHADOW_CUTOUT : ShaderPass.SHADOW;
 	// Entry names are how the host tells stages apart. The cut-out module carries
@@ -90,6 +91,16 @@ fn void? build_depth_pipeline(Gpu* gpu, MeshPipeline* pipeline, vk::Format forma
 		defer catch pipeline.free(gpu);
 		rigid_pipeline.init_shadow(gpu, &mod, format, entries, dynamic_cull: dynamic_cull, density_map: density_map,
 			view_mask: view_mask, color: color, samples: samples, rigid: true)!;
+	}
+	if (preskinned_pipeline != null)
+	{
+		defer catch
+		{
+			if (rigid_pipeline != null) rigid_pipeline.free(gpu);
+			pipeline.free(gpu);
+		}
+		preskinned_pipeline.init_shadow(gpu, &mod, format, entries, dynamic_cull: dynamic_cull,
+			density_map: density_map, view_mask: view_mask, color: color, samples: samples, preskinned: true)!;
 	}
 }
 
