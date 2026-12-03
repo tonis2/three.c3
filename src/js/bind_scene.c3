@@ -71,6 +71,9 @@ fn void JsRuntime.install_bindings(&self)
 	// Saving (js/bind_save.c3)
 	self.bind_save_verbs(host)!!;
 
+	// gRPC over HTTP/2 networking (js/bind_grpc.c3)
+	self.bind_grpc_verbs(host)!!;
+
 	// Physics (js/bind_physics.c3)
 	self.bind_physics_verbs(host)!!;
 

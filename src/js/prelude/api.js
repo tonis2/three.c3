@@ -43,6 +43,7 @@ import { key, keys, owned } from './decorators.js';
 import { track, Entity, entity, instanceOf, emit, setScriptHandler, setClickShaper, report as rulesReport, disposeAll as disposeAllEntities } from './entity.js';
 import { ui } from './ui.js';
 import { xr } from './xr.js';
+import { grpc } from './grpc.js';
 import { Widget, nodes as uiNodes, unmountAll as unmountAllWidgets } from './widget.js';
 import { UiPanel } from './panel.js';
 
@@ -2948,6 +2949,7 @@ export const three = {
 		systems.clear();
 		this.setPost(null);
 		H.dropLoads();
+		H.grpcCloseAll();
 	},
 
 	// Free every asset no live mesh names, and every texture that goes with
@@ -3293,6 +3295,7 @@ export const three = {
 	//   kernel.run({ a, out }, { threads: 1024, push: { scale: 2 } })
 	//   console.log(out.f32(0))
 	compute,
+	grpc,
 };
 
 // Shared by both, including the async refusal: a key handler runs inside a

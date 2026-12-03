@@ -46,3 +46,7 @@
 	path = lib/openxr.c3l
 	url = https://github.com/tonis2/openxr.c3.git
 	branch = main
+[submodule "lib/grpc.c3l"]
+	path = lib/grpc.c3l
+	url = https://github.com/tonis2/grpc.c3l.git
+	branch = main

@@ -155,6 +155,7 @@ const char[*] PRELUDE_UI       = $embed("prelude/ui.js");
 const char[*] PRELUDE_WIDGET   = $embed("prelude/widget.js");
 const char[*] PRELUDE_PANEL    = $embed("prelude/panel.js");
 const char[*] PRELUDE_XR       = $embed("prelude/xr.js");
+const char[*] PRELUDE_GRPC     = $embed("prelude/grpc.js");
 
 <*
  The prelude's modules, by their `three:` specifiers.
@@ -168,7 +169,7 @@ const char[*] PRELUDE_XR       = $embed("prelude/xr.js");
 *>
 fn js::EmbeddedModule[] prelude_parts()
 {
-	static js::EmbeddedModule[28] parts;
+	static js::EmbeddedModule[29] parts;
 	parts = {
 		{ "three:math.js", (char[])PRELUDE_MATH[..] },
 		{ "three:object3d.js", (char[])PRELUDE_OBJECT3D[..] },
@@ -197,6 +198,7 @@ fn js::EmbeddedModule[] prelude_parts()
 		{ "three:widget.js", (char[])PRELUDE_WIDGET[..] },
 		{ "three:panel.js", (char[])PRELUDE_PANEL[..] },
 		{ "three:xr.js", (char[])PRELUDE_XR[..] },
+		{ "three:grpc.js", (char[])PRELUDE_GRPC[..] },
 		{ "three:api.js", (char[])PRELUDE_API[..] },
 	};
 	return parts[..];
@@ -532,6 +534,13 @@ struct JsRuntime
 	*>
 	List{PendingLoad} loads;
 	<*
+	 Active gRPC channels and in-flight unary RPC promises — `js/bind_grpc.c3`.
+	 Each channel owns a background I/O thread joined before `js.close()`.
+	*>
+	List{GrpcChannel*} grpc_channels;
+	uint next_grpc_channel_id;
+	List{PendingGrpcUnary} grpc_unaries;
+	<*
 	 The resolve functions of every `three.nextFrame()` promise still waiting.
 
 	 Settled by the next `tick`, just before it drains the jobs, so the code after
@@ -684,6 +693,8 @@ fn void? JsRuntime.open(&self, MeshPass* pass, Renderer* renderer = null, usz me
 	// that never asks for one, which is most of them.
 	self.uploads.init(mem, 8);
 	self.loads.init(mem, 4);
+	self.grpc_channels.init(mem, 0);
+	self.grpc_unaries.init(mem, 0);
 	self.frame_waiters.init(mem, 4);
 	// One entry per resident image, grown on demand — `hold_texture`.
 	self.texture_handles.init(mem, 8);
@@ -744,6 +755,8 @@ fn void JsRuntime.close(&self)
 	self.clear_uploads();
 	// Waits for every worker still reading, so none outlives the context.
 	self.clear_loads();
+	// Stops and joins every gRPC I/O thread before the JS engine closes.
+	self.clear_grpc();
 	self.clear_frame_waiters();
 	// The interface's callbacks, and then the interface itself: the layer belongs
 	// to the Renderer and outlives this context, so a reload must not leave it
@@ -1196,7 +1209,7 @@ fn void JsRuntime.await_settled(&self, js::Root promise)
 		// entire point of there being a queue. Draining it here regardless would
 		// make `instantiateAsync` in a `main.js` cost exactly what the
 		// synchronous path costs, on the one code path where it matters most.
-		else if (js::promise_state(self.js.held(promise)) != PENDING || (!self.step_upload() && !self.wait_for_load()))
+		else if (js::promise_state(self.js.held(promise)) != PENDING || (!self.step_upload() && !self.wait_for_load() && !self.wait_for_grpc()))
 		{
 			break;
 		}
