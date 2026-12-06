@@ -2,12 +2,13 @@
 #
 # Builds the Quest APK: the engine as a NativeActivity, with one game inside.
 #
-#     packaging/android/build-apk.sh [game] [--fast] [--install] [--run]
+#     packaging/android/build-apk.sh [game] [--fast] [--tls] [--install] [--run]
 #
 # `game` is a .js file (packed as script.js) or a directory holding a main.js.
 # It defaults to examples/vr_castle.js. --fast builds the engine with
-# --safe=no -O3 (no runtime contracts, full optimization). --install puts the
-# APK on the headset adb is connected to; --run also launches it.
+# --safe=no -O3 (no runtime contracts, full optimization). --tls enables
+# statically linked Mbed TLS (-D GRPC_TLS) for encrypted three.grpc connections.
+# --install puts the APK on the headset adb is connected to; --run also launches it.
 #
 # A game pushed to the headset beats the packed one, so a script can be changed
 # without a rebuild:
@@ -25,14 +26,16 @@ API=32
 
 game="$ROOT/examples/vr_castle.js"
 fast=0
+tls=0
 install=0
 run=0
 for arg in "$@"; do
 	case "$arg" in
 		--fast)    fast=1 ;;
+		--tls)     tls=1 ;;
 		--install) install=1 ;;
 		--run)     install=1; run=1 ;;
-		-h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		-h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		*)         game="$(cd "$(dirname "$arg")" && pwd)/$(basename "$arg")" ;;
 	esac
 done
@@ -60,13 +63,24 @@ out="$ROOT/build/android"
 rm -rf "$out/apk" "$out/obj"
 mkdir -p "$out/apk/lib/arm64-v8a" "$out/apk/assets/game" "$out/obj"
 
+c3_extra_flags=()
+tls_libs=()
+tls_tag=""
+if (( tls )); then
+	c3_extra_flags+=(-D GRPC_TLS)
+	tls_tag=", GRPC_TLS"
+	tls_lib="$ROOT/lib/grpc.c3l/lib/android-aarch64/libgrpc_tls.a"
+	[[ -f "$tls_lib" ]] || { echo "build-apk: missing $tls_lib; build via lib/grpc.c3l/native/build-mbedtls.sh android-aarch64" >&2; exit 1; }
+	tls_libs+=("$tls_lib")
+fi
+
 if (( fast )); then
-	echo "==> engine (c3c, android-aarch64, fast: --safe=no -O3)"
-	(cd "$ROOT" && c3c build quest --android-ndk "$ndk" --safe=no -O3)
+	echo "==> engine (c3c, android-aarch64, fast: --safe=no -O3${tls_tag})"
+	(cd "$ROOT" && c3c build quest --android-ndk "$ndk" --safe=no -O3 ${c3_extra_flags[@]+"${c3_extra_flags[@]}"})
 	glue_opt="-O3"
 else
-	echo "==> engine (c3c, android-aarch64)"
-	(cd "$ROOT" && c3c build quest --android-ndk "$ndk")
+	echo "==> engine (c3c, android-aarch64${tls_tag})"
+	(cd "$ROOT" && c3c build quest --android-ndk "$ndk" ${c3_extra_flags[@]+"${c3_extra_flags[@]}"})
 	glue_opt="-O2"
 fi
 
@@ -76,6 +90,7 @@ echo "==> libthree.so"
 "$cc" -shared -o "$out/apk/lib/arm64-v8a/libthree.so" \
 	"$out/obj/glue.o" "$ROOT/build/quest.a" \
 	"$ROOT/lib/ktx.c3l/lib/android-aarch64/libzstd.a" \
+	${tls_libs[@]+"${tls_libs[@]}"} \
 	-L"$(dirname "$loader")" -lopenxr_loader \
 	-landroid -llog -lm -ldl \
 	-u ANativeActivity_onCreate \

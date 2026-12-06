@@ -24,6 +24,7 @@ module three;
 
 import grpc;
 import grpc::h2;
+import grpc::transport;
 import fastjs::js;
 import std::collections::list;
 import std::thread;
@@ -136,6 +137,10 @@ struct GrpcChannel
 	String host;
 	int port;
 	long connect_timeout_ms;
+	bool use_tls;
+	String ca_pem;
+	String server_name;
+	bool insecure_skip_verify;
 
 	Mutex mu;
 	GrpcChannelState state;
@@ -167,6 +172,7 @@ struct PendingGrpcUnary
 *>
 fn void? JsRuntime.bind_grpc_verbs(&self, js::Value host)
 {
+	self.js.@bind(host, "grpcTlsSupported", &js_grpc_tls_supported, self)!;
 	self.js.@bind(host, "grpcConnect", &js_grpc_connect, self)!;
 	self.js.@bind(host, "grpcChannelInfo", &js_grpc_channel_info, self)!;
 	self.js.@bind(host, "grpcClose", &js_grpc_close, self)!;
@@ -314,7 +320,24 @@ fn sz find_active_call(List {IoActiveCall}* active, uint call_id) @local
 fn void GrpcChannel.io_loop(&self)
 {
 	GrpcClient client;
-	if (catch err = client.connect_tcp(self.allocator, self.host, self.port, self.connect_timeout_ms))
+	if (self.use_tls)
+	{
+		if (catch err = client.connect_tls(self.allocator, self.host, self.port, {
+			.ca_pem = self.ca_pem,
+			.server_name = self.server_name,
+			.insecure_skip_verify = self.insecure_skip_verify,
+		}, self.connect_timeout_ms))
+		{
+			String detail = client.last_error();
+			String why = detail.len > 0
+				? string::format(self.allocator, "TLS connect %s:%d failed (%s): %s", self.host, self.port, err, detail)
+				: string::format(self.allocator, "TLS connect %s:%d failed: %s", self.host, self.port, err);
+			defer why.free(self.allocator);
+			self.mu.@in_lock() { fail_channel_locked(self, grpc::StatusCode.UNAVAILABLE, why); };
+			return;
+		}
+	}
+	else if (catch err = client.connect_tcp(self.allocator, self.host, self.port, self.connect_timeout_ms))
 	{
 		String why = string::format(self.allocator, "connect %s:%d failed: %s", self.host, self.port, err);
 		defer why.free(self.allocator);
@@ -615,6 +638,8 @@ fn void GrpcChannel.destroy(&self)
 	self.mailboxes.free();
 	if (self.last_error.len > 0) self.last_error.free(self.allocator);
 	if (self.host.len > 0) self.host.free(self.allocator);
+	if (self.ca_pem.len > 0) self.ca_pem.free(self.allocator);
+	if (self.server_name.len > 0) self.server_name.free(self.allocator);
 	self.mu.destroy();
 	alloc::free(self.allocator, self);
 }
@@ -754,15 +779,31 @@ fn void JsRuntime.clear_grpc(&self)
 // JS host verb implementations
 // ============================================================================
 
+<* `grpcTlsSupported()` — true when the engine was compiled with `-D GRPC_TLS`. *>
+fn bool js_grpc_tls_supported(JsRuntime* self @unused) => grpc::transport::TLS_ENABLED;
+
 <*
- `grpcConnect(host, port, connectTimeoutMs)` — spawn a background gRPC channel and return its id.
+ `grpcConnect(host, port, connectTimeoutMs, useTls, caPem, serverName, insecureSkipVerify)` —
+ spawn a background gRPC channel (h2c, or TLS 1.3/1.2 + ALPN "h2" when `-D GRPC_TLS` is enabled) and return its id.
 
  @return? js::THREW
 *>
-fn uint? js_grpc_connect(JsRuntime* self, String host, int port, int connect_timeout_ms)
+fn uint? js_grpc_connect(
+	JsRuntime* self,
+	String host,
+	int port,
+	int connect_timeout_ms,
+	bool use_tls,
+	String ca_pem,
+	String server_name,
+	bool insecure_skip_verify)
 {
 	if (host.len == 0) return self.js.fail("three.grpc.connect: host must not be empty")~;
 	if (port <= 0 || port > 65535) return self.js.fail("three.grpc.connect: port must be in 1..65535")~;
+	if (use_tls && !grpc::transport::TLS_ENABLED)
+	{
+		return self.js.fail("three.grpc.connect: TLS is not enabled in this build (rebuild with -D GRPC_TLS)")~;
+	}
 
 	GrpcChannel* ch = alloc::new(mem, GrpcChannel);
 	*ch = {
@@ -771,6 +812,10 @@ fn uint? js_grpc_connect(JsRuntime* self, String host, int port, int connect_tim
 		.host = host.copy(mem),
 		.port = port,
 		.connect_timeout_ms = connect_timeout_ms > 0 ? (long)connect_timeout_ms : 5000,
+		.use_tls = use_tls,
+		.ca_pem = ca_pem.len > 0 ? ca_pem.copy(mem) : "",
+		.server_name = server_name.len > 0 ? server_name.copy(mem) : "",
+		.insecure_skip_verify = insecure_skip_verify,
 		.state = CONNECTING,
 	};
 	ch.cmds.init(mem);
@@ -782,6 +827,8 @@ fn uint? js_grpc_connect(JsRuntime* self, String host, int port, int connect_tim
 		ch.completed_unary.free();
 		ch.mailboxes.free();
 		ch.host.free(mem);
+		if (ch.ca_pem.len > 0) ch.ca_pem.free(mem);
+		if (ch.server_name.len > 0) ch.server_name.free(mem);
 		alloc::free(mem, ch);
 		return self.js.fail("three.grpc.connect: mutex init failed: %s", err)~;
 	}

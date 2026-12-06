@@ -44,16 +44,18 @@ function parseAddress(address, options) {
 	const opts = options ?? {};
 	let raw = address.trim();
 	let wantTls = !!opts.tls;
+	let explicitHttps = false;
 	if (raw.startsWith('https://')) {
 		wantTls = true;
+		explicitHttps = true;
 		raw = raw.slice('https://'.length);
 	} else if (raw.startsWith('http://')) {
 		raw = raw.slice('http://'.length);
 	}
-	if (wantTls) {
+	if (wantTls && !H.grpcTlsSupported()) {
 		throw new Error(
-			'three.grpc.connect: TLS is not yet implemented; use cleartext h2c (tls: false) '
-			+ 'or terminate TLS at a local proxy'
+			'three.grpc.connect: TLS is not enabled in this build '
+			+ '(rebuild three.c3 with -D GRPC_TLS or build-apk.sh --tls)'
 		);
 	}
 	// Strip trailing slash if present.
@@ -63,18 +65,28 @@ function parseAddress(address, options) {
 	let portStr = '';
 	if (raw.startsWith('[')) {
 		const close = raw.indexOf(']');
-		if (close < 0 || raw[close + 1] !== ':') {
+		if (close < 0) {
 			throw new RangeError(`three.grpc.connect: invalid IPv6 address "${address}"`);
 		}
 		host = raw.slice(1, close);
-		portStr = raw.slice(close + 2);
+		if (close + 1 === raw.length && explicitHttps) {
+			portStr = '443';
+		} else if (raw[close + 1] === ':') {
+			portStr = raw.slice(close + 2);
+		} else {
+			throw new RangeError(`three.grpc.connect: invalid IPv6 address "${address}"`);
+		}
 	} else {
 		const colon = raw.lastIndexOf(':');
-		if (colon <= 0) {
+		if (colon > 0) {
+			host = raw.slice(0, colon);
+			portStr = raw.slice(colon + 1);
+		} else if (colon < 0 && explicitHttps && raw.length > 0) {
+			host = raw;
+			portStr = '443';
+		} else {
 			throw new RangeError(`three.grpc.connect: expected "host:port", got "${address}"`);
 		}
-		host = raw.slice(0, colon);
-		portStr = raw.slice(colon + 1);
 	}
 
 	const port = Number(portStr);
@@ -82,7 +94,16 @@ function parseAddress(address, options) {
 		throw new RangeError(`three.grpc.connect: invalid port "${portStr}" in "${address}"`);
 	}
 	const connectTimeoutMs = opts.connectTimeoutMs !== undefined ? Math.floor(Number(opts.connectTimeoutMs)) : 5000;
-	return { host, port, connectTimeoutMs };
+	const caPem = opts.caPem !== undefined ? opts.caPem : '';
+	if (typeof caPem !== 'string') {
+		throw new TypeError('three.grpc.connect: options.caPem must be a PEM string');
+	}
+	const serverName = opts.serverName !== undefined ? opts.serverName : '';
+	if (typeof serverName !== 'string') {
+		throw new TypeError('three.grpc.connect: options.serverName must be a string');
+	}
+	const insecureSkipVerify = !!opts.insecureSkipVerify;
+	return { host, port, connectTimeoutMs, wantTls, caPem, serverName, insecureSkipVerify };
 }
 
 export class GrpcStream {
@@ -196,12 +217,13 @@ export class GrpcChannel {
 }
 
 export const grpc = {
+	tlsSupported: !!H.grpcTlsSupported(),
 	Status: GrpcStatus,
 	Channel: GrpcChannel,
 	Stream: GrpcStream,
 	connect(address, options = {}) {
-		const { host, port, connectTimeoutMs } = parseAddress(address, options);
-		const id = H.grpcConnect(host, port, connectTimeoutMs);
+		const { host, port, connectTimeoutMs, wantTls, caPem, serverName, insecureSkipVerify } = parseAddress(address, options);
+		const id = H.grpcConnect(host, port, connectTimeoutMs, wantTls, caPem, serverName, insecureSkipVerify);
 		return new GrpcChannel(id, `${host}:${port}`);
 	},
 };
