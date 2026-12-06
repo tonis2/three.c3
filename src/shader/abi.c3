@@ -198,6 +198,7 @@ fn void append_shader_abi(DString* out)
 	append_shady_struct(out, MeshCluster, "@address", "walked from src/scene/cluster.c3");
 	append_shady_struct(out, CullFrame, "@address", WIRE_HOME);
 	append_shady_struct(out, DrawRecord, "@address", WIRE_HOME);
+	append_shady_struct(out, MaterialAnim, "@address", WIRE_HOME);
 	append_shady_struct(out, FrameBlock, "@address", WIRE_HOME);
 }
 

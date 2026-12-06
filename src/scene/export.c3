@@ -2354,7 +2354,7 @@ fn bool Exporter.drives_a_bone(&self, AssetId id, AnimationClip* clip)
 *>
 fn int Exporter.first_target(&self, AssetId id, uint node, AnimatedPath path)
 {
-	if (path == AnimatedPath.WEIGHTS) return -1;
+	if (path == AnimatedPath.WEIGHTS || path.is_material()) return -1;
 	foreach (&skeleton : self.skeletons)
 	{
 		if (!(skeleton.asset == id)) continue;
@@ -2471,6 +2471,7 @@ fn gltf::AnimationProperty gltf_path(AnimatedPath path) @local
 		case ROTATION: return gltf::AnimationProperty.ROTATION;
 		case SCALE: return gltf::AnimationProperty.SCALE;
 		case WEIGHTS: return gltf::AnimationProperty.WEIGHTS;
+		default: return gltf::AnimationProperty.POINTER;
 	}
 }
 

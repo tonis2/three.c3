@@ -62,6 +62,8 @@ const bool SURFACE_RELIEF           @spec(116) = true;
 const bool SURFACE_STOCHASTIC       @spec(117) = true;
 const bool SURFACE_EXTRA_MAPS       @spec(118) = true;
 const bool SURFACE_BASE_MAP         @spec(119) = true;
+// Per-material `KHR_animation_pointer` override path (`SKIP_MATERIAL_ANIM`).
+const bool SURFACE_MATERIAL_ANIM    @spec(122) = true;
 
 // `Light.meta.w` bit 18: a receiver with a lightmap already has this light's
 // direct diffuse in its tile. `shade_lights` skips the diffuse half for those

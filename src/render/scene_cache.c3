@@ -731,6 +731,7 @@ fn vk::Rect2D MeshPass.scene_cache_update(&self, SceneCache* cache, Target* targ
 		projection_state = @hash_value(projection_state, material.bounds);
 		if (node.skin >= 0) projection_state = @hash_value(projection_state, self.pose_content_key);
 		if (node.morph != 0) projection_state = @hash_value(projection_state, self.morph_content_key);
+		if (node.mat_anim != 0) projection_state = @hash_value(projection_state, self.material_anim_content_key);
 		NodeId id = { (uint)slot, node.generation };
 		SoftMesh* soft = self.scene.physics.soft_for(id);
 		if (soft != null) projection_state = @hash_value(projection_state, self.soft_content_key);
@@ -784,6 +785,7 @@ fn vk::Rect2D MeshPass.scene_cache_update(&self, SceneCache* cache, Target* targ
 		state = @hash_value(state, node.pose_next);
 		state = @hash_value(state, node.pose_t);
 		state = @hash_value(state, node.morph);
+		state = @hash_value(state, node.mat_anim);
 		state = @hash_value(state, node.lightmap);
 		state = @hash_value(state, cache.node_group_states[slot]);
 		state = @hash_value(state, cache.material_states[node.material]);
@@ -792,6 +794,7 @@ fn vk::Rect2D MeshPass.scene_cache_update(&self, SceneCache* cache, Target* targ
 		// than once without advancing time.
 		if (node.skin >= 0) state = @hash_value(state, self.pose_content_key);
 		if (node.morph != 0) state = @hash_value(state, self.morph_content_key);
+		if (node.mat_anim != 0) state = @hash_value(state, self.material_anim_content_key);
 		if (soft != null) state = @hash_value(state, self.soft_content_key);
 		if (material.reads_time)
 		{

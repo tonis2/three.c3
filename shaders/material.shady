@@ -81,6 +81,13 @@ const uint FLAG_COLORS_ARE_MASK = 1024;
 // larger of with what is there, so a leaf's edge never uncovers the room.
 const uint FLAG_BLENDED = 16384;
 
+// Per-instance material animation override bitmask (`MaterialAnim.flags`).
+const uint MAT_ANIM_UV         = 1u;
+const uint MAT_ANIM_BASE_COLOR = 2u;
+const uint MAT_ANIM_EMISSIVE   = 4u;
+const uint MAT_ANIM_ROUGHNESS  = 8u;
+const uint MAT_ANIM_METALLIC   = 16u;
+
 // sRGB to linear, for the one colour that arrives from a file rather than from
 // the frame: the instance colour is what a person picked in a colour picker.
 fn float3 srgb_to_linear(float3 c)
@@ -983,9 +990,42 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 {
 	DrawRecord* draw = push.draw;
 
+	float4 base_color = draw.base_color;
+	float4 surface = draw.surface;
+	float3 emissive = draw.emissive.rgb;
+	float2 uv = input.uv * draw.uv_transform.xy + draw.uv_transform.zw;
+	if (SURFACE_MATERIAL_ANIM && input.mat_anim != 0u)
+	{
+		uint ai = input.mat_anim - 1u;
+		uint aflags = push.frame[0].material_anims[ai].flags;
+		if ((aflags & MAT_ANIM_UV) != 0u)
+		{
+			float4 r0 = push.frame[0].material_anims[ai].uv_row0;
+			float4 r1 = push.frame[0].material_anims[ai].uv_row1;
+			uv = float2(
+				input.uv.x * r0.x + input.uv.y * r0.y + r0.z,
+				input.uv.x * r1.x + input.uv.y * r1.y + r1.z
+			);
+		}
+		if ((aflags & MAT_ANIM_BASE_COLOR) != 0u)
+		{
+			base_color = push.frame[0].material_anims[ai].base_color;
+		}
+		if ((aflags & MAT_ANIM_EMISSIVE) != 0u)
+		{
+			emissive = push.frame[0].material_anims[ai].emissive.rgb;
+		}
+		if ((aflags & (MAT_ANIM_ROUGHNESS | MAT_ANIM_METALLIC)) != 0u)
+		{
+			float4 ms = push.frame[0].material_anims[ai].surface;
+			if ((aflags & MAT_ANIM_ROUGHNESS) != 0u) surface.x = ms.x;
+			if ((aflags & MAT_ANIM_METALLIC) != 0u) surface.y = ms.y;
+		}
+	}
+
 	Surface s;
-	if (MATERIAL_BUILT_IN) { s.albedo = draw.base_color.rgb * input.color.rgb; }
-	else { s.albedo = draw.base_color.rgb * srgb_to_linear(input.color.rgb); }
+	if (MATERIAL_BUILT_IN) { s.albedo = base_color.rgb * input.color.rgb; }
+	else { s.albedo = base_color.rgb * srgb_to_linear(input.color.rgb); }
 	// **The built-in look applies glTF's COLOR_0 itself**, as `mesh.slang`'s own
 	// fragment stage does: a tint on the base colour unless the file painted the
 	// attribute as a layer weight, which is what `FLAG_COLORS_ARE_MASK` says.
@@ -1032,14 +1072,13 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 	s.scale = input.origin.w;
 	s.color = input.color;
 	s.mesh_uv = input.uv;
-	s.uv = input.uv * draw.uv_transform.xy + draw.uv_transform.zw;
+	s.uv = uv;
 
 	// The record's material fields, before the maps multiply into them. One
 	// scope for the four map reads and the alpha test, so a mesh with no uvs
 	// skips the lot and a map can only bend what is already there.
-	float4 surface = draw.surface;
 	float occlusion = 1.0;
-	float3 emissive = draw.emissive.rgb;
+	float base_alpha = 1.0;
 	// The share of the pixel's samples an opaque fragment covers: below 1 only
 	// along a cut-out's edge, when the alpha test is coverage.
 	float coverage = 1.0;
@@ -1103,7 +1142,7 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 			// threshold, so the edge is smoothed like a triangle's and the leaf
 			// keeps its shape. A fragment that covers nothing is still discarded,
 			// so the body never shades it.
-			float cut = base.a * draw.base_color.a;
+			float cut = base.a * base_color.a;
 			if (SURFACE_ALPHA_TEST && SURFACE_ALPHA_COVERAGE)
 			{
 				coverage = saturate((cut - draw.surface.w) / max(fwidth(cut), 0.0001) + 0.5);
@@ -1113,6 +1152,7 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 			{
 				discard;
 			}
+			base_alpha = base.a;
 			s.albedo *= base.rgb;
 		}
 
@@ -1244,7 +1284,8 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 	// albedo, and the mask flag drops it for the same reason: a mask's fourth
 	// channel is a fourth weight rather than an opacity. A scripted module keeps
 	// `material.slang`'s alpha, which is the material's and the copy's alone.
-	float alpha = draw.base_color.a * input.color.a;
+	float alpha = base_color.a * input.color.a;
+	if (MATERIAL_BUILT_IN && (draw.flags & FLAG_BLENDED) != 0) alpha *= base_alpha;
 	if (MATERIAL_BUILT_IN && (draw.flags & FLAG_COLORS_ARE_MASK) == 0) alpha *= input.vertex_color.a;
 
 	// Before `shade`, so a debug view of a scene whose bodies are expensive is

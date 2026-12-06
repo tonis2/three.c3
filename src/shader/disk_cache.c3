@@ -131,7 +131,7 @@ or array behind a device address is address arithmetic, which Adreno needs, and
 a stored module would still carry the access chain. From then on codegen
 changes move `shady::CODEGEN_REVISION` instead.
 *>
-const uint SHADER_CACHE_FORMAT_VERSION = 10;
+const uint SHADER_CACHE_FORMAT_VERSION = 11;
 
 <*
  What kind of value a spec constant holds.

@@ -172,6 +172,8 @@ struct Instance
 	 the shader cannot trust. It costs 16 bytes an instance and no draw call.
 	*>
 	float[4] lightmap;
+	// Index (+1) into `FrameBlock.material_anims`, or 0 for no animated material override.
+	uint mat_anim;
 }
 
 <*
@@ -625,6 +627,10 @@ struct Scene
 	// not carry ten thousand empty lists for a feature none of them use.
 	List{MorphWeights} morphs;
 
+	// The nodes carrying active `KHR_animation_pointer` material overrides —
+	// `Scene.set_material_anim`. Side table beside `morphs` for the same reason.
+	List{NodeMaterialAnim} material_anims;
+
 	// The nodes an application poses by hand — `Scene.set_palette`. A side table
 	// beside `morphs` and for its reason, and empty in every scene whose
 	// characters are posed by a clip or by bone nodes, which is all of them until
@@ -963,6 +969,7 @@ fn Scene* Scene.init(&self)
 	self.followers.init(mem, 4);
 	self.tracked.init(mem, 4);
 	self.morphs.init(mem, 4);
+	self.material_anims.init(mem, 4);
 	self.palettes.init(mem, 1);
 	self.foot_rigs.init(mem, 1);
 	self.draws.init(mem, 64);
@@ -1125,6 +1132,7 @@ fn void Scene.drop_player(&self, NodeId root)
 	foreach (i, &candidate : self.players)
 	{
 		if (candidate.root != root) continue;
+		candidate.clear_materials(self);
 		candidate.free();
 		self.players.remove_at(i);
 		return;
@@ -1207,6 +1215,8 @@ fn void Scene.free(&self)
 	foreach (&entry : self.morphs) entry.weights.free();
 	self.morphs.free();
 	self.morphs = { };
+	self.material_anims.free();
+	self.material_anims = { };
 	// The matrices before the table, for the morphs' reason: each entry owns a
 	// `List` of its own and freeing the table alone would leak one per posed node.
 	foreach (&entry : self.palettes) entry.matrices.free();
@@ -1427,6 +1437,31 @@ fn void Scene.collect_skinned(&self, NodeId id, List{SkinnedTarget}* out)
 }
 
 <*
+ Collect every mesh node in a subtree whose asset primitive names a glTF
+ material, for `KHR_animation_pointer` material channels.
+*>
+fn void Scene.collect_material_targets(&self, NodeId id, AssetId asset, Asset* owner, List{MaterialTarget}* out)
+{
+	Node* node = self.node(id);
+	if (node == null) return;
+
+	if (node.asset == asset && node.mesh != NO_MESH && node.mesh < owner.meshes.len())
+	{
+		int mat_index = owner.meshes[node.mesh].gltf_material;
+		if (mat_index >= 0)
+		{
+			out.push({ .node = id, .gltf_material = (uint)mat_index });
+		}
+	}
+
+	sz children = node.children.len();
+	for (sz i = 0; i < children; i++)
+	{
+		self.collect_material_targets(self.node(id).children[i], asset, owner, out);
+	}
+}
+
+<*
  Gives a freshly instantiated subtree its animation player, if the asset has
  anything to play.
 
@@ -1523,6 +1558,8 @@ fn bool Scene.bind_player(&self, AssetId asset, NodeId root, uint[] gltf_nodes, 
 	// leave the rest in their bind pose.
 	player.skinned.init(mem, 1);
 	self.collect_skinned(root, &player.skinned);
+	player.material_targets.init(mem, 2);
+	self.collect_material_targets(root, asset, loaded, &player.material_targets);
 
 	self.players.push(player);
 	return true;
@@ -4145,6 +4182,7 @@ fn void Scene.build_draw_list(
 					// and zero on everything it did not touch.
 					.morph = node.morph,
 					.lightmap = self.lightmap_live ? node.lightmap : (float[4]) { 0, 0, 0, 0 },
+					.mat_anim = node.mat_anim,
 			};
 			// Straight into the mapped buffer when there is one, and into the list
 			// when there is not. `placed` is the index either way, which is what makes

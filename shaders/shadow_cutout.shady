@@ -25,6 +25,7 @@ struct CutoutOutput
 {
 	float4 sv_position @position @invariant;
 	float2 uv;
+	uint mat_anim;
 }
 
 // The material's base colour map, and the only image this pass ever reads. It is
@@ -85,11 +86,30 @@ fn void cutout_fragment(CutoutOutput input)
 	if ((draw.flags & FLAG_HAS_UVS) == 0) return;
 
 	float2 uv = input.uv * draw.uv_transform.xy + draw.uv_transform.zw;
+	float alpha_factor = draw.base_color.a;
+	if (input.mat_anim != 0u)
+	{
+		uint ai = input.mat_anim - 1u;
+		uint aflags = push.frame[0].material_anims[ai].flags;
+		if ((aflags & 1u) != 0u)
+		{
+			float4 r0 = push.frame[0].material_anims[ai].uv_row0;
+			float4 r1 = push.frame[0].material_anims[ai].uv_row1;
+			uv = float2(
+				input.uv.x * r0.x + input.uv.y * r0.y + r0.z,
+				input.uv.x * r1.x + input.uv.y * r1.y + r1.z
+			);
+		}
+		if ((aflags & 2u) != 0u)
+		{
+			alpha_factor = push.frame[0].material_anims[ai].base_color.a;
+		}
+	}
 	// A plain `Sample` and not a stochastic one, even on a material that asked
 	// for scattering: the three-tap blend is there to hide a tiling repeat in a
 	// *colour*, and a blend of three alphas cuts a shape that is in none of the
 	// three.
-	if (three_textures[draw.texture_index[SLOT_BASE_COLOR]].Sample(uv).a * draw.base_color.a < draw.surface.w) discard;
+	if (three_textures[draw.texture_index[SLOT_BASE_COLOR]].Sample(uv).a * alpha_factor < draw.surface.w) discard;
 }
 
 // The sampler is a slot of the device-wide texture array - set 1, bound once for
@@ -104,6 +124,7 @@ fn CutoutOutput cutoutVertexMain(VertexIn input) @vertex
 	CutoutOutput output;
 	output.sv_position = posed_clip(input.vid, input.iid, input.view);
 	output.uv = shadow_uv(push.draw, input.iid, input.vid);
+	output.mat_anim = push.instances[input.iid].mat_anim;
 	return output;
 }
 

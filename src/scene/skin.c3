@@ -422,12 +422,10 @@ fn void pose_at(
 		float[4] value;
 		foreach (&channel : clip.channels)
 		{
+			// A baked pose is a table of joint matrices; morph weights and material
+			// pointers do not move joints — skip before sampling or indexing `scratch`.
+			if (channel.path == AnimatedPath.WEIGHTS || channel.path.is_material()) continue;
 			if (channel.node >= scratch.len) continue;
-			// A baked pose is a table of joint matrices and a morph weight is not
-			// one, so this is the one channel the bake has nothing to do with — and
-			// skipping it *before* the sample matters, because a WEIGHTS channel is
-			// as wide as the mesh has targets and `value` is four floats.
-			if (channel.path == AnimatedPath.WEIGHTS) continue;
 			channel.sample(time, value[..]);
 
 			switch (channel.path)

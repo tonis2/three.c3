@@ -358,6 +358,11 @@ struct MeshPass
 	vk::Memory[MAX_FRAMES_IN_FLIGHT] morph_buffers;
 	sz[MAX_FRAMES_IN_FLIGHT] morph_capacity;
 
+	// This frame's per-instance animated material overrides — `write_material_anims`.
+	// Empty in scenes with no active `KHR_animation_pointer` material channels.
+	vk::Memory[MAX_FRAMES_IN_FLIGHT] material_anim_buffers;
+	sz[MAX_FRAMES_IN_FLIGHT] material_anim_capacity;
+
 	// ---- Compute skinning, which is opt-in per character ---------------------
 	// 
 	// Built on the first frame that has a compute-routed character in it, and not
@@ -464,12 +469,16 @@ struct MeshPass
 	// Where this frame's morph weights are, or 0 when nothing morphed —
 	// `write_morph_weights`.
 	ulong morph_address;
+	// Where this frame's animated material overrides are, or 0 when none are active —
+	// `write_material_anims`.
+	ulong material_anim_address;
 	// Where this frame's deformed vertices are, or 0 when no soft body drew —
 	// `write_soft_vertices`.
 	ulong soft_address;
 	// Content keys for buffers whose device addresses stay stable while bytes move.
 	ulong pose_content_key;
 	ulong morph_content_key;
+	ulong material_anim_content_key;
 	ulong soft_content_key;
 
 	<*
@@ -1183,6 +1192,7 @@ fn void? MeshPass.prepare(&self, Gpu* gpu, vk::CommandBuffer cmd, Target* target
 	self.prepared = false;
 	self.pose_content_key = KEY_SEED;
 	self.morph_content_key = KEY_SEED;
+	self.material_anim_content_key = KEY_SEED;
 	self.soft_content_key = KEY_SEED;
 	// From nothing, every frame: the fold below has to describe this frame's
 	// uploads and nothing carried over from the last one.
@@ -1284,6 +1294,8 @@ fn void? MeshPass.prepare(&self, Gpu* gpu, vk::CommandBuffer cmd, Target* target
 	// `build_draw_list` copies that into the instance a moment later.
 	ulong morph_address = self.write_morph_weights(gpu, slot)!;
 	self.morph_address = morph_address;
+	ulong material_anim_address = self.write_material_anims(gpu, slot)!;
+	self.material_anim_address = material_anim_address;
 
 	// Before the draw list, because the draw list depends on the answer. A caster
 	// the camera cannot see still throws a shadow into the frame, so a frame with a
@@ -1390,6 +1402,7 @@ fn void? MeshPass.prepare(&self, Gpu* gpu, vk::CommandBuffer cmd, Target* target
 			self.camera.near_plane, self.camera.far_plane },
 		.view_rect = rect_floats(self.scene_rect),
 		.directional_lights = self.directional_lights(),
+		.material_anims = (MaterialAnim*)material_anim_address,
 	};
 	self.live_address = live_address;
 	// Already written, unless the growth inside the callback faulted — in which
@@ -2573,6 +2586,7 @@ fn void MeshPass.fold_frame_key(&self, uint slot, FrameBlock* frame)
 	timeless.live_poses = frame.live_poses != null ? (SkinJoint*)1 : null;
 	timeless.lights = frame.lights != null ? (Light*)1 : null;
 	timeless.morph_weights = frame.morph_weights != null ? (float*)1 : null;
+	timeless.material_anims = frame.material_anims != null ? (MaterialAnim*)1 : null;
 	timeless.shadow_views = frame.shadow_views != null ? (ShadowGpuView*)1 : null;
 	timeless.cluster_counts = frame.cluster_counts != null ? (uint*)1 : null;
 	timeless.cluster_indices = frame.cluster_indices != null ? (uint*)1 : null;
@@ -2779,6 +2793,8 @@ fn void? MeshPass.resolve_lit_pipelines(&self, Gpu* gpu, Target* target)
 	@pool()
 	{
 		bool[] mesh_base_map = alloc::new_array(tmem, bool, self.materials.len());
+		bool[] mat_has_anim = alloc::new_array(tmem, bool, self.materials.len());
+		bool[] mat_anim_specular = alloc::new_array(tmem, bool, self.materials.len());
 		if (self.scene != null)
 		{
 			foreach (bucket : self.scene.buckets)
@@ -2786,6 +2802,19 @@ fn void? MeshPass.resolve_lit_pipelines(&self, Gpu* gpu, Target* target)
 				if (bucket.material >= self.materials.len() || mesh_base_map[bucket.material]) continue;
 				GpuMesh* mesh = self.assets.mesh(bucket.asset, bucket.mesh);
 				if (mesh != null && mesh.texture != NO_TEXTURE) mesh_base_map[bucket.material] = true;
+			}
+			if (self.material_anim_address != 0)
+			{
+				foreach (&anim : self.scene.material_anims)
+				{
+					Node* node = self.scene.node(anim.node);
+					if (node == null || node.material >= self.materials.len()) continue;
+					mat_has_anim[node.material] = true;
+					if ((anim.flags & (MAT_ANIM_ROUGHNESS | MAT_ANIM_METALLIC)) != 0)
+					{
+						mat_anim_specular[node.material] = true;
+					}
+				}
 			}
 		}
 		foreach (i, &material : self.materials)
@@ -2816,7 +2845,8 @@ fn void? MeshPass.resolve_lit_pipelines(&self, Gpu* gpu, Target* target)
 				|| mesh_base_map[i]
 				|| material.alpha_test > 0.0f;
 			float roughness = 1.0f - material.one_minus_roughness;
-			bool skip_specular = !entry.custom_specular && !has_mr && material.metalness <= 0.0f
+			bool skip_specular = !entry.custom_specular && !has_mr && !mat_anim_specular[i]
+				&& material.metalness <= 0.0f
 				&& (material.reflectance <= 0.0f || roughness >= 0.88f);
 			// The frame's features, plus per-material alpha test, specular and map bits.
 			uint skip = variants
@@ -2827,6 +2857,7 @@ fn void? MeshPass.resolve_lit_pipelines(&self, Gpu* gpu, Target* target)
 					| (material.stochastic ? 0 : SKIP_STOCHASTIC)
 					| (has_extra_maps ? 0 : SKIP_EXTRA_MAPS)
 					| (has_base_map ? 0 : SKIP_BASE_MAP)
+					| (mat_has_anim[i] ? 0 : SKIP_MATERIAL_ANIM)
 				: 0;
 			bool coverage = self.cuts_as_coverage(material);
 			if (entry.base == material.pipeline && entry.skip == skip && entry.tone == self.scene_tone
@@ -3502,6 +3533,80 @@ fn ulong? MeshPass.write_morph_weights(&self, Gpu* gpu, uint slot)
 		self.morph_content_key = hash_bytes(KEY_SEED, weights, (usz)((sz)at * float::size));
 	}
 	return self.morph_buffers[slot].address;
+}
+
+<*
+ Upload this frame's per-instance animated material overrides and write each
+ animated node's 1-based slot into `Node.mat_anim`.
+
+ Precomposes `KHR_texture_transform` (scale, rotation, offset) into a 2x3 affine
+ matrix on the CPU so the fragment shader runs no trig instructions.
+*>
+fn ulong? MeshPass.write_material_anims(&self, Gpu* gpu, uint slot)
+{
+	self.scene.sweep_material_anims();
+	if (self.scene.material_anims.len() == 0) return 0;
+
+	sz needed = self.scene.material_anims.len();
+	gpu.grow_slot_buffer(
+		&self.material_anim_buffers[slot],
+		&self.material_anim_capacity[slot],
+		needed,
+		16,
+		MaterialAnim::size
+	)!;
+
+	MaterialAnim* out = (MaterialAnim*)self.material_anim_buffers[slot].data();
+	uint at = 0;
+
+	foreach (&entry : self.scene.material_anims)
+	{
+		Node* node = self.scene.node(entry.node);
+		if (node == null) continue;
+		if (entry.flags == 0)
+		{
+			node.mat_anim = 0;
+			continue;
+		}
+
+		float sx = entry.uv_scale[0];
+		float sy = entry.uv_scale[1];
+		float ox = entry.uv_offset[0];
+		float oy = entry.uv_offset[1];
+		float cos_r = entry.uv_rotation != 0.0f ? math::cos(entry.uv_rotation) : 1.0f;
+		float sin_r = entry.uv_rotation != 0.0f ? math::sin(entry.uv_rotation) : 0.0f;
+
+		out[at] = {
+			.uv_row0 = { cos_r * sx, sin_r * sy, ox, 0.0f },
+			.uv_row1 = { -sin_r * sx, cos_r * sy, oy, 0.0f },
+			.base_color = entry.base_color,
+			.emissive = {
+				entry.emissive_factor[0] * entry.emissive_strength,
+				entry.emissive_factor[1] * entry.emissive_strength,
+				entry.emissive_factor[2] * entry.emissive_strength,
+				0.0f,
+			},
+			.surface = {
+				math::clamp(entry.roughness, 0.0f, 1.0f),
+				math::clamp(entry.metallic, 0.0f, 1.0f),
+				0.0f,
+				0.0f,
+			},
+			.flags = entry.flags,
+		};
+		node.mat_anim = at + 1;
+		at++;
+	}
+
+	if (at == 0) return 0;
+
+	if (self.frame_key_enabled)
+	{
+		usz bytes = (usz)((sz)at * MaterialAnim::size);
+		self.frame_key = hash_bytes(self.frame_key, out, bytes);
+		self.material_anim_content_key = hash_bytes(KEY_SEED, out, bytes);
+	}
+	return self.material_anim_buffers[slot].address;
 }
 
 <*
@@ -4686,6 +4791,9 @@ fn void MeshPass.free(&self, Gpu* gpu)
 		if (self.morph_buffers[i].buffer != null) self.morph_buffers[i].free();
 		self.morph_buffers[i] = { };
 		self.morph_capacity[i] = 0;
+		if (self.material_anim_buffers[i].buffer != null) self.material_anim_buffers[i].free();
+		self.material_anim_buffers[i] = { };
+		self.material_anim_capacity[i] = 0;
 		if (self.pose_buffers[i].buffer != null) self.pose_buffers[i].free();
 		if (self.posed_buffers[i].buffer != null) self.posed_buffers[i].free();
 		if (self.soft_buffers[i].buffer != null) self.soft_buffers[i].free();

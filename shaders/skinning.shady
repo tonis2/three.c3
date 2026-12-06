@@ -61,6 +61,7 @@ struct InstanceData
 	float pose_t;
 	uint morph;
 	float4 lightmap;
+	uint mat_anim;
 }
 
 fn InstanceData instance_at(Instance* instances, uint i)
@@ -75,6 +76,7 @@ fn InstanceData instance_at(Instance* instances, uint i)
 	data.pose_t = instances[i].pose_t;
 	data.morph = instances[i].morph;
 	data.lightmap = instances[i].lightmap;
+	data.mat_anim = instances[i].mat_anim;
 	return data;
 }
 

@@ -24,6 +24,7 @@ module three_tests::animation;
 import three;
 import three_tests::device;
 import vk;
+import image;
 import std::core::test;
 import std::io::file;
 import std::math;
@@ -32,6 +33,7 @@ import std::math::matrix;
 import std::math::quaternion;
 
 const String FIXTURE = "test/fixtures/hierarchy.glb";
+const String POINTER_FIXTURE = "test/fixtures/pointer_anim.glb";
 
 const uint W = 200;
 const uint H = 150;
@@ -1285,5 +1287,216 @@ fn void a_blend_asked_every_frame_lets_a_clip_go() @test
 			"half a second of blends with a quarter-second fade left `slide` on the stack at %f",
 			layer_of(renderer, prop, "slide") == null ? 0.0f : layer_of(renderer, prop, "slide").weight);
 		test::@check(scene.player(prop).layer_count == 1, "%d layers remain", scene.player(prop).layer_count);
+	};
+}
+
+// ============================================================================
+// KHR_animation_pointer (node & material texture/color/emissive animations)
+// ============================================================================
+
+fn char[4] pixel_at(image::Image* shot, uint x, uint y) @local
+{
+	sz i = ((sz)y * (sz)shot.width + (sz)x) * 4;
+	return { shot.pixels[i], shot.pixels[i + 1], shot.pixels[i + 2], shot.pixels[i + 3] };
+}
+
+fn void aim_front(three::Renderer* renderer, float distance = 3.2f) @local
+{
+	renderer.pass.camera.target = { 0, 0, 0 };
+	renderer.pass.camera.yaw = 0.0f;
+	renderer.pass.camera.pitch = 0.0f;
+	renderer.pass.camera.distance = distance;
+	renderer.pass.lighting.ambient = 1.0f;
+}
+
+<*
+ `KHR_animation_pointer` node targets (`/nodes/0/translation`) drive transforms
+ identically to core node channels.
+*>
+fn void pointer_node_channel_moves_the_node() @test
+{
+	test::@check(file::is_file(POINTER_FIXTURE), "%s is missing", POINTER_FIXTURE);
+
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Scene* scene = renderer.pass.scene;
+		three::AssetId id = renderer.pass.assets.load(&renderer.gpu, POINTER_FIXTURE)!!;
+		three::NodeId prop = scene.instantiate(id, scene.root, "prop");
+
+		scene.play(prop, "node_ptr", loop: false);
+		scene.step_animations(0.5f);
+		scene.update_world_matrices();
+
+		three::NodeId card = named(scene, "card");
+		three::Node* node = scene.node(card);
+		test::@check(near(node.position, { 1.0f, 0.0f, 0.0f }, 0.01f),
+			"expected midpoint x=1.0, got (%f, %f, %f)", node.position.x, node.position.y, node.position.z);
+	};
+}
+
+<*
+ `KHR_animation_pointer` STEP flipbook over `KHR_texture_transform/offset`
+ preserves the material's static `scale=[0.5, 0.5]` and renders each of the four
+ atlas quadrants onto the screen.
+*>
+fn void pointer_flipbook_steps_uv_cells_and_renders_each_color() @test
+{
+	test::@check(file::is_file(POINTER_FIXTURE), "%s is missing", POINTER_FIXTURE);
+
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Scene* scene = renderer.pass.scene;
+		three::AssetId id = renderer.pass.assets.load(&renderer.gpu, POINTER_FIXTURE)!!;
+		three::NodeId prop = scene.instantiate(id, scene.root, "prop");
+		aim_front(renderer, 3.0f);
+
+		// t=0.0 -> offset [0, 0] -> Red quadrant
+		scene.play(prop, "flipbook", loop: false, time: 0.0f);
+		image::Image shot0 = renderer.capture()!!;
+		defer shot0.free();
+		char[4] p0 = pixel_at(&shot0, W / 2, H / 2);
+		test::@check(p0[0] > 160 && p0[1] < 80 && p0[2] < 80,
+			"frame 0 should be red, got rgba(%d,%d,%d,%d)", p0[0], p0[1], p0[2], p0[3]);
+
+		// t=0.3 -> STEP holds 0.25 key -> offset [0.5, 0] -> Green quadrant
+		scene.play(prop, "flipbook", loop: false, time: 0.3f);
+		image::Image shot1 = renderer.capture()!!;
+		defer shot1.free();
+		char[4] p1 = pixel_at(&shot1, W / 2, H / 2);
+		test::@check(p1[1] > 160 && p1[0] < 80 && p1[2] < 80,
+			"frame 1 should be green, got rgba(%d,%d,%d,%d)", p1[0], p1[1], p1[2], p1[3]);
+
+		// t=0.6 -> STEP holds 0.5 key -> offset [0, 0.5] -> Blue quadrant
+		scene.play(prop, "flipbook", loop: false, time: 0.6f);
+		image::Image shot2 = renderer.capture()!!;
+		defer shot2.free();
+		char[4] p2 = pixel_at(&shot2, W / 2, H / 2);
+		test::@check(p2[2] > 160 && p2[0] < 80 && p2[1] < 80,
+			"frame 2 should be blue, got rgba(%d,%d,%d,%d)", p2[0], p2[1], p2[2], p2[3]);
+
+		// t=0.8 -> STEP holds 0.75 key -> offset [0.5, 0.5] -> Yellow quadrant
+		scene.play(prop, "flipbook", loop: false, time: 0.8f);
+		image::Image shot3 = renderer.capture()!!;
+		defer shot3.free();
+		char[4] p3 = pixel_at(&shot3, W / 2, H / 2);
+		test::@check(p3[0] > 160 && p3[1] > 160 && p3[2] < 80,
+			"frame 3 should be yellow, got rgba(%d,%d,%d,%d)", p3[0], p3[1], p3[2], p3[3]);
+	};
+}
+
+<*
+ Two copies of one glTF play a texture animation at independent phases and stay
+ batched in a single instanced draw call.
+*>
+fn void pointer_two_copies_render_different_frames_in_one_draw() @test
+{
+	test::@check(file::is_file(POINTER_FIXTURE), "%s is missing", POINTER_FIXTURE);
+
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Scene* scene = renderer.pass.scene;
+		three::AssetId id = renderer.pass.assets.load(&renderer.gpu, POINTER_FIXTURE)!!;
+		three::NodeId left = scene.instantiate(id, scene.root, "left");
+		three::NodeId right = scene.instantiate(id, scene.root, "right");
+		scene.node(left).position = { -1.1f, 0.0f, 0.0f };
+		scene.node(right).position = { 1.1f, 0.0f, 0.0f };
+		scene.mark_moved(left);
+		scene.mark_moved(right);
+		aim_front(renderer, 4.6f);
+
+		// Left on Red (t=0.0), Right on Blue (t=0.55)
+		scene.play(left, "flipbook", loop: false, time: 0.0f);
+		scene.play(right, "flipbook", loop: false, time: 0.55f);
+
+		image::Image shot = renderer.capture()!!;
+		defer shot.free();
+
+		char[4] pl = pixel_at(&shot, W / 4, H / 2);
+		char[4] pr = pixel_at(&shot, (W * 3) / 4, H / 2);
+		test::@check(pl[0] > 160 && pl[2] < 80,
+			"left copy should render red, got rgba(%d,%d,%d,%d)", pl[0], pl[1], pl[2], pl[3]);
+		test::@check(pr[2] > 160 && pr[0] < 80,
+			"right copy should render blue, got rgba(%d,%d,%d,%d)", pr[0], pr[1], pr[2], pr[3]);
+
+		three::SceneStats stats = renderer.pass.stats();
+		test::@check(stats.draw_calls == 1,
+			"two copies with different animated UV phases should stay 1 draw call, got %d", stats.draw_calls);
+	};
+}
+
+<*
+ LINEAR `KHR_animation_pointer` channels interpolate UV offset/rotation,
+ `baseColorFactor`, `emissiveFactor`, and `emissiveStrength`, and crossfading
+ into a clip without material channels clears the override back to rest.
+*>
+fn void pointer_emissive_and_base_color_render_and_blend() @test
+{
+	test::@check(file::is_file(POINTER_FIXTURE), "%s is missing", POINTER_FIXTURE);
+
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Scene* scene = renderer.pass.scene;
+		three::AssetId id = renderer.pass.assets.load(&renderer.gpu, POINTER_FIXTURE)!!;
+		three::NodeId prop = scene.instantiate(id, scene.root, "prop");
+		three::NodeId card = named(scene, "card");
+
+		scene.play(prop, "scroll", loop: false);
+		scene.step_animations(0.5f);
+
+		three::NodeMaterialAnim anim = scene.material_anim(card)!!;
+		test::@check((anim.flags & three::MAT_ANIM_UV) != 0, "expected UV flag");
+		test::@check((anim.flags & three::MAT_ANIM_BASE_COLOR) != 0, "expected base_color flag");
+		test::@check((anim.flags & three::MAT_ANIM_EMISSIVE) != 0, "expected emissive flag");
+		test::@check(math::abs(anim.uv_offset[0] - 0.25f) < 0.01f, "uv_offset.x=%f", anim.uv_offset[0]);
+		test::@check(math::abs(anim.uv_scale[0] - 0.5f) < 0.01f, "rest uv_scale.x=%f", anim.uv_scale[0]);
+		test::@check(math::abs(anim.uv_rotation - 0.25f) < 0.01f, "uv_rotation=%f", anim.uv_rotation);
+		test::@check(math::abs(anim.base_color[0] - 0.6f) < 0.01f, "base_color.r=%f", anim.base_color[0]);
+		test::@check(math::abs(anim.base_color[3] - 0.75f) < 0.01f, "base_color.a=%f", anim.base_color[3]);
+		test::@check(math::abs(anim.emissive_factor[2] - 0.5f) < 0.01f, "emissive.b=%f", anim.emissive_factor[2]);
+		test::@check(math::abs(anim.emissive_strength - 2.0f) < 0.01f, "emissive_strength=%f", anim.emissive_strength);
+
+		// Render at t=1.0 with zero ambient light: bright cyan emissive must dominate.
+		scene.step_animations(0.5f);
+		aim_front(renderer, 3.0f);
+		renderer.pass.lighting.ambient = 0.0f;
+		image::Image shot = renderer.capture()!!;
+		defer shot.free();
+		char[4] px = pixel_at(&shot, W / 2, H / 2);
+		test::@check(px[1] > 150 && px[2] > 180,
+			"expected bright cyan emissive glow, got rgba(%d,%d,%d,%d)", px[0], px[1], px[2], px[3]);
+
+		// Crossfade into `node_ptr` (which drives no materials) -> clears material override at end.
+		scene.play(prop, "node_ptr", loop: false, fade: 0.2f);
+		scene.step_animations(0.25f);
+		test::@check(!@ok(scene.material_anim(card)), "material override should clear after fade to non-material clip");
+	};
+}
+
+<*
+ Stopping a material animation holds its frame, and killing the subtree clears
+ `Scene.material_anims` cleanly.
+*>
+fn void pointer_stop_holds_and_drop_clears() @test
+{
+	test::@check(file::is_file(POINTER_FIXTURE), "%s is missing", POINTER_FIXTURE);
+
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Scene* scene = renderer.pass.scene;
+		three::AssetId id = renderer.pass.assets.load(&renderer.gpu, POINTER_FIXTURE)!!;
+		three::NodeId prop = scene.instantiate(id, scene.root, "prop");
+		three::NodeId card = named(scene, "card");
+
+		scene.play(prop, "flipbook", loop: true, time: 0.3f);
+		scene.stop(prop);
+		scene.step_animations(0.5f);
+
+		three::NodeMaterialAnim held = scene.material_anim(card)!!;
+		test::@check(math::abs(held.uv_offset[0] - 0.5f) < 0.01f && math::abs(held.uv_offset[1]) < 0.01f,
+			"stopped flipbook should hold [0.5, 0], got [%f, %f]", held.uv_offset[0], held.uv_offset[1]);
+
+		scene.remove(prop);
+		test::@check(scene.material_anims.len() == 0,
+			"removing subtree should leave 0 material anim entries, got %d", scene.material_anims.len());
 	};
 }

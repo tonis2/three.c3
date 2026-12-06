@@ -73,6 +73,7 @@ fn float4 posed_clip(uint vid, uint iid, uint view)
 		instance.pose_t = push.instances[iid].pose_t;
 		instance.morph = push.instances[iid].morph;
 		instance.lightmap = zero;
+		instance.mat_anim = 0u;
 		// A shadow has to be cast by the face the character is wearing, so the same
 		// pose the draw path computes runs here - `shaders/skinning.shady` is that
 		// text, used by both. `normal` and `tangent` are discards: this pass has

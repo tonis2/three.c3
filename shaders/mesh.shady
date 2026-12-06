@@ -211,6 +211,7 @@ fn void mesh_vertex(VertexIn input, out VertexOutput output)
 	if (MATERIAL_BUILT_IN) output.color = float4(srgb_to_linear(v.color.rgb), v.color.a);
 	output.vertex_color = v.vertex_color;
 	output.variant = v.variant;
+	output.mat_anim = instance.mat_anim;
 	// Straight from the gather and not recomputed: a body may write `v.origin`.
 	// The copy's volume-scale cube root is carried in `instance.normal[3].w`.
 	output.origin = float4(v.origin, instance.normal[3].w);

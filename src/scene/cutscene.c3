@@ -84,8 +84,16 @@ fn AnimationClip? read_one_off(gltf::GltfStream* file, uint index, Asset* actor,
 	defer catch clip.free();
 
 	read_channels(file, index, &clip.channels);
-	foreach (&channel : clip.channels)
+	for (sz i = clip.channels.len(); i > 0; i--)
 	{
+		AnimationChannel* channel = &clip.channels[i - 1];
+		if (channel.path.is_material())
+		{
+			if (channel.times.len > 0) free(channel.times.ptr);
+			if (channel.values.len > 0) free(channel.values.ptr);
+			clip.channels.remove_at(i - 1);
+			continue;
+		}
 		*unbound = channel.node;
 		channel.node = bind_stub(actor, &file.gltf, stub_root, anchor, channel.node)!;
 	}

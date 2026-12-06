@@ -88,4 +88,5 @@ fn void computeMain(ComputeIn input) @compute @threads(64, 1, 1)
 	push.dst_instances[dst].pose_t    = push.src_instances[iid].pose_t;
 	push.dst_instances[dst].morph     = push.src_instances[iid].morph;
 	push.dst_instances[dst].lightmap  = push.src_instances[iid].lightmap;
+	push.dst_instances[dst].mat_anim  = push.src_instances[iid].mat_anim;
 }

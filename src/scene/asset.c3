@@ -400,6 +400,10 @@ struct GpuMesh
 	// file and is uploaded at the moment it is built.
 	int gltf_mesh;
 	int gltf_primitive;
+	// Index into the file's `materials`, or -1 when the primitive names none.
+	// Read from JSON in `describe_primitive` so `KHR_animation_pointer` can bind
+	// material channels before any mesh uploads.
+	int gltf_material;
 }
 
 <*
@@ -780,6 +784,10 @@ struct Asset
 	// instance and lives on `Scene`.
 	List{AnimationClip} clips;
 
+	// Rest values of each glTF material in `stream.gltf.materials`, read once at
+	// load from JSON for `KHR_animation_pointer` material channel evaluation.
+	List{AssetMaterialRest} material_rests;
+
 	// The number of live `Mesh` nodes pointing here, maintained by
 	// `Scene.create_slot` and `Scene.kill` — the two places a node can start or
 	// stop naming an asset — so there is one implementation of it rather than one
@@ -796,6 +804,23 @@ struct Asset
 	// freed, which is what makes every outstanding `AssetId` to it stale.
 	uint generation;
 	bool alive;
+}
+
+<*
+ Rest values of one glTF material from JSON, used by `KHR_animation_pointer`
+ blending and partial overrides (e.g. animating only UV offset while keeping
+ static UV scale from `KHR_texture_transform`).
+*>
+struct AssetMaterialRest
+{
+	float[4] base_color;
+	float[3] emissive_factor;
+	float emissive_strength;
+	float[2] uv_scale;
+	float[2] uv_offset;
+	float uv_rotation;
+	float roughness;
+	float metallic;
 }
 
 <*
@@ -1528,6 +1553,8 @@ fn void free_asset_memory(Gpu* gpu, Asset* asset)
 	free_nodes(asset);
 	free_physics(asset);
 	free_stream(asset);
+	asset.material_rests.free();
+	asset.material_rests = { };
 	if (asset.has_terrain)
 	{
 		asset.terrain.heights.free();
@@ -2982,6 +3009,7 @@ fn Asset? read_asset(String path, BasisTargets targets, bool ahead = false, int*
 	record_nodes(&asset, &asset.stream, mesh_first.array_view(), mesh_count.array_view());
 	record_lights(&asset, &asset.stream);
 	record_navigation(&asset, &asset.stream);
+	record_material_rests(&asset, &asset.stream);
 	record_clips(&asset);
 	return asset;
 }
@@ -3011,6 +3039,7 @@ fn GpuMesh describe_primitive(gltf::GltfStream* stream, gltf::Mesh mesh, gltf::P
 		.base_color = { 1, 1, 1, 1 },
 		.gltf_mesh = -1,
 		.gltf_primitive = -1,
+		.gltf_material = -1,
 	};
 
 	sz? position_accessor = primitive.attributes.get("POSITION");
@@ -3019,6 +3048,12 @@ fn GpuMesh describe_primitive(gltf::GltfStream* stream, gltf::Mesh mesh, gltf::P
 
 	out.name = mesh.name.len > 0 ? mesh.name.copy(mem) : "";
 	out.vertex_count = stream.gltf.accessors[position_accessor].count;
+
+	sz? material_index = primitive.attributes.get("material");
+	if (try material_index && material_index < stream.gltf.materials.len())
+	{
+		out.gltf_material = (int)material_index;
+	}
 
 	gltf::Aabb box = stream.gltf.primitive_aabb(primitive);
 	out.bounds = { .min = box.min, .max = box.max };
@@ -3566,6 +3601,37 @@ fn void free_nodes(Asset* asset) @local
 
  `Assets.ensure_clip` is what reads the curves, on the first `play`.
 *>
+fn void record_material_rests(Asset* asset, gltf::GltfStream* stream) @local
+{
+	if (stream.gltf.materials.len() == 0) return;
+	asset.material_rests.init(mem, stream.gltf.materials.len());
+	foreach (material : stream.gltf.materials)
+	{
+		UvTransform uv = material_uv_transform(material);
+		asset.material_rests.push(
+			{
+				.base_color = {
+					material.baseColorFactor[0],
+					material.baseColorFactor[1],
+					material.baseColorFactor[2],
+					material.baseColorFactor[3],
+				},
+				.emissive_factor = {
+					material.emissiveFactor[0],
+					material.emissiveFactor[1],
+					material.emissiveFactor[2],
+				},
+				.emissive_strength = material.emissiveStrength,
+				.uv_scale = uv.scale,
+				.uv_offset = uv.offset,
+				.uv_rotation = uv.rotation,
+				.roughness = material.roughnessFactor,
+				.metallic = material.metallicFactor,
+			}
+		);
+	}
+}
+
 fn void record_clips(Asset* asset) @local
 {
 	if (asset.stream.gltf.animations.len() == 0) return;
@@ -3619,6 +3685,152 @@ fn void Assets.ensure_clip(&self, AssetId asset, uint clip)
 
 	owner.clips[clip].channels.init(mem, 8);
 	read_channels(&owner.stream, source_index, &owner.clips[clip].channels);
+	foreach (&ch : owner.clips[clip].channels)
+	{
+		if (ch.path.is_material())
+		{
+			owner.clips[clip].has_material_channels = true;
+			break;
+		}
+	}
+}
+
+struct ResolvedPointer @local
+{
+	bool valid;
+	bool is_base_color_uv;
+	uint target;
+	AnimatedPath path;
+}
+
+fn ResolvedPointer parse_animation_pointer(String ptr) @local
+{
+	ResolvedPointer out;
+	if (ptr.len < 4 || ptr[0] != '/') return out;
+
+	sz? slash1 = ptr.index_of_char_from('/', 1);
+	if (catch slash1) return out;
+	sz? slash2 = ptr.index_of_char_from('/', slash1 + 1);
+	if (catch slash2) return out;
+	if (slash1 <= 1 || slash2 <= slash1 + 1 || slash2 + 1 >= ptr.len) return out;
+
+	String kind = ptr[1 .. slash1 - 1];
+	uint? idx = ptr[slash1 + 1 .. slash2 - 1].to_uint();
+	if (catch idx) return out;
+	String prop = ptr[slash2 + 1 ..];
+
+	out.target = idx;
+	if (kind == "nodes")
+	{
+		switch (prop)
+		{
+			case "translation":
+				out.path = AnimatedPath.TRANSLATION;
+				out.valid = true;
+			case "rotation":
+				out.path = AnimatedPath.ROTATION;
+				out.valid = true;
+			case "scale":
+				out.path = AnimatedPath.SCALE;
+				out.valid = true;
+			case "weights":
+				out.path = AnimatedPath.WEIGHTS;
+				out.valid = true;
+			default:
+				break;
+		}
+		return out;
+	}
+
+	if (kind == "materials")
+	{
+		switch (prop)
+		{
+			case "pbrMetallicRoughness/baseColorFactor":
+				out.path = AnimatedPath.MATERIAL_BASE_COLOR;
+				out.valid = true;
+			case "emissiveFactor":
+				out.path = AnimatedPath.MATERIAL_EMISSIVE;
+				out.valid = true;
+			case "extensions/KHR_materials_emissive_strength/emissiveStrength":
+				out.path = AnimatedPath.MATERIAL_EMISSIVE_STRENGTH;
+				out.valid = true;
+			case "pbrMetallicRoughness/roughnessFactor":
+				out.path = AnimatedPath.MATERIAL_ROUGHNESS;
+				out.valid = true;
+			case "pbrMetallicRoughness/metallicFactor":
+				out.path = AnimatedPath.MATERIAL_METALLIC;
+				out.valid = true;
+			case "pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/offset":
+				out.path = AnimatedPath.MATERIAL_UV_OFFSET;
+				out.is_base_color_uv = true;
+				out.valid = true;
+			case "pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/scale":
+				out.path = AnimatedPath.MATERIAL_UV_SCALE;
+				out.is_base_color_uv = true;
+				out.valid = true;
+			case "pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/rotation":
+				out.path = AnimatedPath.MATERIAL_UV_ROTATION;
+				out.is_base_color_uv = true;
+				out.valid = true;
+			case "emissiveTexture/extensions/KHR_texture_transform/offset":
+			case "normalTexture/extensions/KHR_texture_transform/offset":
+			case "occlusionTexture/extensions/KHR_texture_transform/offset":
+			case "pbrMetallicRoughness/metallicRoughnessTexture/extensions/KHR_texture_transform/offset":
+				out.path = AnimatedPath.MATERIAL_UV_OFFSET;
+				out.valid = true;
+			case "emissiveTexture/extensions/KHR_texture_transform/scale":
+			case "normalTexture/extensions/KHR_texture_transform/scale":
+			case "occlusionTexture/extensions/KHR_texture_transform/scale":
+			case "pbrMetallicRoughness/metallicRoughnessTexture/extensions/KHR_texture_transform/scale":
+				out.path = AnimatedPath.MATERIAL_UV_SCALE;
+				out.valid = true;
+			case "emissiveTexture/extensions/KHR_texture_transform/rotation":
+			case "normalTexture/extensions/KHR_texture_transform/rotation":
+			case "occlusionTexture/extensions/KHR_texture_transform/rotation":
+			case "pbrMetallicRoughness/metallicRoughnessTexture/extensions/KHR_texture_transform/rotation":
+				out.path = AnimatedPath.MATERIAL_UV_ROTATION;
+				out.valid = true;
+			default:
+				break;
+		}
+	}
+	return out;
+}
+
+fn gltf::AccessorType expected_accessor_type(uint stride) @local
+{
+	switch (stride)
+	{
+		case 1: return gltf::AccessorType.SCALAR;
+		case 2: return gltf::AccessorType.VEC2;
+		case 3: return gltf::AccessorType.VEC3;
+		default: return gltf::AccessorType.VEC4;
+	}
+}
+
+fn uint channel_stride(AnimatedPath path) @local
+{
+	switch (path)
+	{
+		case AnimatedPath.TRANSLATION:
+		case AnimatedPath.SCALE:
+		case AnimatedPath.MATERIAL_EMISSIVE:
+			return 3;
+		case AnimatedPath.ROTATION:
+		case AnimatedPath.MATERIAL_BASE_COLOR:
+			return 4;
+		case AnimatedPath.MATERIAL_UV_OFFSET:
+		case AnimatedPath.MATERIAL_UV_SCALE:
+			return 2;
+		case AnimatedPath.MATERIAL_UV_ROTATION:
+		case AnimatedPath.MATERIAL_EMISSIVE_STRENGTH:
+		case AnimatedPath.MATERIAL_ROUGHNESS:
+		case AnimatedPath.MATERIAL_METALLIC:
+			return 1;
+		case AnimatedPath.WEIGHTS:
+			return 0;
+	}
 }
 
 <*
@@ -3638,14 +3850,24 @@ fn void read_channels(gltf::GltfStream* stream, uint source_index, List{Animatio
 	foreach (&channel : source.channels)
 	{
 		AnimatedPath path;
+		uint target_index = channel.target.node;
+		bool is_base_color_uv = false;
 		switch (channel.target.path)
 		{
 			case gltf::AnimationProperty.TRANSLATION: path = AnimatedPath.TRANSLATION;
 			case gltf::AnimationProperty.ROTATION: path = AnimatedPath.ROTATION;
 			case gltf::AnimationProperty.SCALE: path = AnimatedPath.SCALE;
 			case gltf::AnimationProperty.WEIGHTS: path = AnimatedPath.WEIGHTS;
+			case gltf::AnimationProperty.POINTER:
+				ResolvedPointer resolved = parse_animation_pointer(channel.target.pointer);
+				if (!resolved.valid) continue;
+				path = resolved.path;
+				target_index = resolved.target;
+				is_base_color_uv = resolved.is_base_color_uv;
 			default: continue;
 		}
+
+		if (path.is_material() && target_index >= stream.gltf.materials.len()) continue;
 
 		if (channel.sampler >= source.samplers.len()) continue;
 		gltf::AnimationSampler sampler = source.samplers[channel.sampler];
@@ -3661,15 +3883,14 @@ fn void read_channels(gltf::GltfStream* stream, uint source_index, List{Animatio
 		// and reading it would run off the end of the buffer.
 		uint per_key = sampler.interpolation == gltf::Interpolation.CUBICSPLINE ? 3 : 1;
 
-		// A transform channel's element *is* the value — one VEC3 or one VEC4 per
-		// key. A WEIGHTS channel's elements are scalars, one per target per key, so
-		// its stride is how many targets the mesh has — and **the sampler is the
-		// only place that number appears in a form a channel can read**, since the
-		// channel names a node and the targets are on the node's mesh.
-		bool scalar = path == AnimatedPath.WEIGHTS;
+		// A transform or material channel's element *is* the value — SCALAR, VEC2,
+		// VEC3 or VEC4 per key. A WEIGHTS channel's elements are scalars, one per
+		// target per key, so its stride is inferred from `values.count`.
+		bool weights_array = path == AnimatedPath.WEIGHTS;
 		uint stride;
-		if (scalar)
+		if (weights_array)
 		{
+			if (values.type != gltf::AccessorType.SCALAR) continue;
 			uint per_frame = (uint)times.count * per_key;
 			if (per_frame == 0 || values.count % per_frame != 0) continue;
 			stride = (uint)(values.count / per_frame);
@@ -3677,33 +3898,63 @@ fn void read_channels(gltf::GltfStream* stream, uint source_index, List{Animatio
 		}
 		else
 		{
-			stride = path == AnimatedPath.ROTATION ? 4 : 3;
+			stride = channel_stride(path);
+			if (values.type != expected_accessor_type(stride)) continue;
 			if (values.count != times.count * per_key) continue;
 		}
 
+		// When a glTF clip animates the same UV property on several texture slots of
+		// one material, deduplicate to a single channel (preferring baseColorTexture)
+		// because three.c3 applies one UV transform per material.
+		sz replace_slot = -1;
+		if (path == AnimatedPath.MATERIAL_UV_OFFSET
+			|| path == AnimatedPath.MATERIAL_UV_SCALE
+			|| path == AnimatedPath.MATERIAL_UV_ROTATION)
+		{
+			bool skip_dup = false;
+			foreach (i, &existing : *out)
+			{
+				if (existing.node != target_index || existing.path != path) continue;
+				if (is_base_color_uv)
+				{
+					replace_slot = (sz)i;
+				}
+				else
+				{
+					skip_dup = true;
+				}
+				break;
+			}
+			if (skip_dup) continue;
+		}
+
 		AnimationChannel built = {
-			.node = channel.target.node,
+			.node = target_index,
 			.path = path,
 			.interp = sampler.interpolation,
 			.stride = stride,
-			.times = mem::new_array(
-				float,
-				times.count
-			), // A scalar channel's accessor already holds one float per slot, so the
-			// flat array is the accessor's own length; a vector channel's holds one
-			// element per key and is unpacked into `stride` floats each.
-			.values = mem::new_array(float, scalar ? (sz)values.count : (sz)values.count * stride),
+			.times = mem::new_array(float, times.count),
+			.values = mem::new_array(float, (weights_array || stride == 1) ? (sz)values.count : (sz)values.count * stride),
 		};
 
 		for (sz k = 0; k < times.count; k++)
 		{
 			built.times[k] = stream.@cast_buffer(times, k, float);
 		}
-		if (scalar)
+		if (weights_array || stride == 1)
 		{
 			for (sz k = 0; k < values.count; k++)
 			{
 				built.values[k] = stream.@cast_buffer(values, k, float);
+			}
+		}
+		else if (stride == 2)
+		{
+			for (sz k = 0; k < values.count; k++)
+			{
+				Vec2 value = stream.@cast_buffer(values, k, Vec2);
+				built.values[(usz)k * 2] = value[0];
+				built.values[(usz)k * 2 + 1] = value[1];
 			}
 		}
 		else if (stride == 4)
@@ -3719,11 +3970,20 @@ fn void read_channels(gltf::GltfStream* stream, uint source_index, List{Animatio
 			for (sz k = 0; k < values.count; k++)
 			{
 				Vec3 value = stream.@cast_buffer(values, k, Vec3);
-				for (uint c = 0; c < stride; c++) built.values[(usz)k * stride + c] = value[c];
+				for (uint c = 0; c < 3; c++) built.values[(usz)k * 3 + c] = value[c];
 			}
 		}
 
-		out.push(built);
+		if (replace_slot >= 0)
+		{
+			if ((*out)[replace_slot].times.len > 0) free((*out)[replace_slot].times.ptr);
+			if ((*out)[replace_slot].values.len > 0) free((*out)[replace_slot].values.ptr);
+			(*out)[replace_slot] = built;
+		}
+		else
+		{
+			out.push(built);
+		}
 	}
 }
 

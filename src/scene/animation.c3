@@ -60,7 +60,18 @@ enum AnimatedPath
 	ROTATION,
 	SCALE,
 	WEIGHTS,
+	// `KHR_animation_pointer` material targets (`channel.node` holds the glTF material index).
+	MATERIAL_UV_OFFSET,
+	MATERIAL_UV_SCALE,
+	MATERIAL_UV_ROTATION,
+	MATERIAL_BASE_COLOR,
+	MATERIAL_EMISSIVE,
+	MATERIAL_EMISSIVE_STRENGTH,
+	MATERIAL_ROUGHNESS,
+	MATERIAL_METALLIC,
 }
+
+fn bool AnimatedPath.is_material(self) => self.ordinal >= AnimatedPath.MATERIAL_UV_OFFSET.ordinal;
 
 <*
  One curve: a list of times, a list of values, and which node's which channel it
@@ -73,7 +84,9 @@ enum AnimatedPath
 *>
 struct AnimationChannel
 {
-	uint node; // glTF node index, which is what a channel targets
+	// glTF node index for transform/morph channels, or glTF material index when
+	// `path.is_material()` is true.
+	uint node;
 
 	AnimatedPath path;
 	gltf::Interpolation interp;
@@ -111,6 +124,8 @@ struct AnimationClip
 
 	List{AnimationChannel} channels;
 	bool loaded;
+	// True when `channels` contains at least one `KHR_animation_pointer` material channel.
+	bool has_material_channels;
 
 	// Put on the asset after load by `Assets.add_clip` — a cutscene's one-off.
 	// Never baked, so a baked character plays it composed on the CPU, and always
@@ -307,6 +322,16 @@ struct SkinnedTarget
 	uint skin;
 }
 
+<*
+ One mesh node driven by a glTF material index under this player's subtree, for
+ `KHR_animation_pointer` material channels.
+*>
+struct MaterialTarget
+{
+	NodeId node;
+	uint gltf_material;
+}
+
 
 <*
  The most clips one character blends at once.
@@ -405,6 +430,11 @@ struct AnimationPlayer
 	// drew and are shared by every copy in the scene.
 	List{SkinnedTarget} skinned;
 
+	// Mesh nodes under `root` keyed to their glTF material index, collected once
+	// by `Scene.bind_player` for `KHR_animation_pointer` material channels. Owned.
+	List{MaterialTarget} material_targets;
+	bool materials_driven;
+
 	<*
 	 The clips this character is blending, in the order they arrived, and how many.
 	 Empty is the state a player spends most of its life in, and is not the same as
@@ -493,6 +523,9 @@ fn void AnimationPlayer.free(&self)
 	self.targets = { };
 	self.skinned.free();
 	self.skinned = { };
+	self.material_targets.free();
+	self.material_targets = { };
+	self.materials_driven = false;
 	self.weight_scratch.free();
 	self.weight_scratch = { };
 	self.posed.free();
@@ -864,6 +897,19 @@ fn bool AnimationPlayer.layer_has_targets(&self, AnimationLayer* layer, Asset* o
 	bool hit = false;
 	foreach (&channel : clip.channels)
 	{
+		if (channel.path.is_material())
+		{
+			foreach (&target : self.material_targets)
+			{
+				if (target.gltf_material == channel.node)
+				{
+					hit = true;
+					break;
+				}
+			}
+			if (hit) break;
+			continue;
+		}
 		if (channel.node < self.targets.len() && self.targets[channel.node].is_set())
 		{
 			hit = true;
@@ -922,7 +968,11 @@ fn BakedPose* AnimationPlayer.layer_segment(&self, AnimationLayer* layer, Asset*
 *>
 fn void AnimationPlayer.pose(&self, Scene* scene, Asset* owner)
 {
-	if (self.layer_count == 0) return;
+	if (self.layer_count == 0)
+	{
+		self.clear_materials(scene);
+		return;
+	}
 	AnimationLayer* only = &self.layers[0];
 	if (self.layer_count == 1 && only.weight >= 1.0f && only.clip >= 0 && only.clip < owner.clips.len()
 		&& !self.composes(&owner.clips[only.clip]))
@@ -937,6 +987,7 @@ fn void AnimationPlayer.pose(&self, Scene* scene, Asset* owner)
 	{
 		self.blend_layers(scene, owner);
 	}
+	self.pose_materials(scene, owner);
 	self.key_pose(scene, owner);
 }
 
@@ -969,7 +1020,10 @@ fn bool AnimationPlayer.forget_clip(&self, Scene* scene, Asset* owner, uint clip
 				self.reset_targets(scene, owner, leaving);
 				foreach (&channel : leaving.channels)
 				{
-					if (channel.node < self.targets.len()) scene.mark_moved(self.targets[channel.node]);
+					if (!channel.path.is_material() && channel.node < self.targets.len())
+					{
+						scene.mark_moved(self.targets[channel.node]);
+					}
 				}
 			}
 			self.remove_layer(i - 1);
@@ -989,6 +1043,7 @@ fn bool AnimationPlayer.forget_clip(&self, Scene* scene, Asset* owner, uint clip
 	self.phased = self.phased && locked;
 	if (self.layer_count > 0) return true;
 
+	self.clear_materials(scene);
 	self.composed = false;
 	foreach (&target : self.skinned)
 	{
@@ -1035,7 +1090,7 @@ fn void AnimationPlayer.blend_layers(&self, Scene* scene, Asset* owner)
 		AnimationClip* clip = &owner.clips[layer.clip];
 		foreach (&channel : clip.channels)
 		{
-			if (channel.node >= nodes) continue;
+			if (channel.path.is_material() || channel.node >= nodes) continue;
 			LayerSum* sum = &self.sums[channel.node];
 			// Every node a layer drives is written, at nothing as well: the frame a
 			// layer fades out on is the frame its nodes go back to rest, and a node
@@ -1159,6 +1214,14 @@ fn void AnimationPlayer.reset_targets(&self, Scene* scene, Asset* owner, Animati
 {
 	foreach (&channel : clip.channels)
 	{
+		if (channel.path.is_material())
+		{
+			foreach (&target : self.material_targets)
+			{
+				if (target.gltf_material == channel.node) scene.clear_material_anim(target.node);
+			}
+			continue;
+		}
 		if (channel.node >= self.targets.len() || channel.node >= owner.nodes.len()) continue;
 		NodeId id = self.targets[channel.node];
 		if (!id.is_set()) continue;
@@ -1273,6 +1336,7 @@ fn void AnimationPlayer.write_clip(&self, Scene* scene, AnimationClip* clip, flo
 
 	foreach (&channel : clip.channels)
 	{
+		if (channel.path.is_material()) continue;
 		if (channel.node >= self.targets.len()) continue;
 		NodeId id = self.targets[channel.node];
 		if (!id.is_set()) continue;
@@ -1305,6 +1369,202 @@ fn void AnimationPlayer.write_clip(&self, Scene* scene, AnimationClip* clip, flo
 		// world-matrix walk may skip itself. See `Scene.mark_moved`.
 		scene.mark_moved(id);
 	}
+}
+
+<*
+ Remove any per-node animated material overrides this player wrote.
+*>
+fn void AnimationPlayer.clear_materials(&self, Scene* scene)
+{
+	if (!self.materials_driven) return;
+	foreach (&target : self.material_targets)
+	{
+		scene.clear_material_anim(target.node);
+	}
+	self.materials_driven = false;
+}
+
+struct MaterialSum @local
+{
+	bool touched;
+	uint flags;
+	float[2] uv_offset;
+	float uv_offset_w;
+	float[2] uv_scale;
+	float uv_scale_w;
+	float uv_rotation;
+	float uv_rotation_w;
+	float[4] base_color;
+	float base_color_w;
+	float[3] emissive;
+	float emissive_w;
+	float emissive_strength;
+	float emissive_strength_w;
+	float roughness;
+	float roughness_w;
+	float metallic;
+	float metallic_w;
+}
+
+<*
+ Sample and blend all active `KHR_animation_pointer` material channels across
+ the player's layer stack and write per-node overrides into `Scene.material_anims`.
+
+ Handles both single-clip playback and multi-layer crossfading symmetrically
+ against `Asset.material_rests`, leaving untouched sub-properties at their rest
+ values (for example keeping static UV scale when only UV offset is keyed).
+*>
+fn void AnimationPlayer.pose_materials(&self, Scene* scene, Asset* owner)
+{
+	if (self.material_targets.len() == 0 || owner.material_rests.len() == 0) return;
+
+	bool any_material_layer = false;
+	for (uint i = 0; i < self.layer_count; i++)
+	{
+		AnimationLayer* layer = &self.layers[i];
+		if (layer.clip >= 0 && layer.clip < owner.clips.len() && owner.clips[layer.clip].has_material_channels)
+		{
+			any_material_layer = true;
+			break;
+		}
+	}
+	if (!any_material_layer)
+	{
+		self.clear_materials(scene);
+		return;
+	}
+
+	@pool()
+	{
+		sz mat_count = owner.material_rests.len();
+		MaterialSum[] sums = alloc::new_array(tmem, MaterialSum, mat_count);
+
+		float total = 0;
+		for (uint i = 0; i < self.layer_count; i++)
+		{
+			if (self.layers[i].weight > 0) total += self.layers[i].weight;
+		}
+		float norm = total > 1.0f ? 1.0f / total : 1.0f;
+
+		float[4] value;
+		for (uint i = 0; i < self.layer_count; i++)
+		{
+			AnimationLayer* layer = &self.layers[i];
+			float w = layer.weight * norm;
+			if (layer.clip < 0 || layer.clip >= owner.clips.len()) continue;
+			AnimationClip* clip = &owner.clips[layer.clip];
+			if (!clip.has_material_channels) continue;
+
+			foreach (&channel : clip.channels)
+			{
+				if (!channel.path.is_material() || channel.node >= mat_count) continue;
+				MaterialSum* s = &sums[channel.node];
+				s.touched = true;
+				if (w <= 0) continue;
+
+				channel.sample(layer.time, value[..]);
+				switch (channel.path)
+				{
+					case AnimatedPath.MATERIAL_UV_OFFSET:
+						s.uv_offset[0] += value[0] * w;
+						s.uv_offset[1] += value[1] * w;
+						s.uv_offset_w += w;
+						s.flags |= MAT_ANIM_UV;
+					case AnimatedPath.MATERIAL_UV_SCALE:
+						s.uv_scale[0] += value[0] * w;
+						s.uv_scale[1] += value[1] * w;
+						s.uv_scale_w += w;
+						s.flags |= MAT_ANIM_UV;
+					case AnimatedPath.MATERIAL_UV_ROTATION:
+						s.uv_rotation += value[0] * w;
+						s.uv_rotation_w += w;
+						s.flags |= MAT_ANIM_UV;
+					case AnimatedPath.MATERIAL_BASE_COLOR:
+						for (uint c = 0; c < 4; c++) s.base_color[c] += value[c] * w;
+						s.base_color_w += w;
+						s.flags |= MAT_ANIM_BASE_COLOR;
+					case AnimatedPath.MATERIAL_EMISSIVE:
+						for (uint c = 0; c < 3; c++) s.emissive[c] += value[c] * w;
+						s.emissive_w += w;
+						s.flags |= MAT_ANIM_EMISSIVE;
+					case AnimatedPath.MATERIAL_EMISSIVE_STRENGTH:
+						s.emissive_strength += value[0] * w;
+						s.emissive_strength_w += w;
+						s.flags |= MAT_ANIM_EMISSIVE;
+					case AnimatedPath.MATERIAL_ROUGHNESS:
+						s.roughness += value[0] * w;
+						s.roughness_w += w;
+						s.flags |= MAT_ANIM_ROUGHNESS;
+					case AnimatedPath.MATERIAL_METALLIC:
+						s.metallic += value[0] * w;
+						s.metallic_w += w;
+						s.flags |= MAT_ANIM_METALLIC;
+					default:
+						break;
+				}
+			}
+		}
+
+		bool any_active = false;
+		foreach (&target : self.material_targets)
+		{
+			if (target.gltf_material >= mat_count) continue;
+			MaterialSum* s = &sums[target.gltf_material];
+			if (!s.touched || s.flags == 0)
+			{
+				if (self.materials_driven) scene.clear_material_anim(target.node);
+				continue;
+			}
+
+			AssetMaterialRest* rest = &owner.material_rests[target.gltf_material];
+			NodeMaterialAnim state = {
+				.node = target.node,
+				.flags = s.flags,
+				.uv_scale = s.uv_scale_w > 0
+					? (float[2]){
+						s.uv_scale[0] + rest.uv_scale[0] * (1.0f - s.uv_scale_w),
+						s.uv_scale[1] + rest.uv_scale[1] * (1.0f - s.uv_scale_w),
+					}
+					: rest.uv_scale,
+				.uv_offset = s.uv_offset_w > 0
+					? (float[2]){
+						s.uv_offset[0] + rest.uv_offset[0] * (1.0f - s.uv_offset_w),
+						s.uv_offset[1] + rest.uv_offset[1] * (1.0f - s.uv_offset_w),
+					}
+					: rest.uv_offset,
+				.uv_rotation = s.uv_rotation_w > 0
+					? s.uv_rotation + rest.uv_rotation * (1.0f - s.uv_rotation_w)
+					: rest.uv_rotation,
+				.base_color = s.base_color_w > 0
+					? (float[4]){
+						s.base_color[0] + rest.base_color[0] * (1.0f - s.base_color_w),
+						s.base_color[1] + rest.base_color[1] * (1.0f - s.base_color_w),
+						s.base_color[2] + rest.base_color[2] * (1.0f - s.base_color_w),
+						s.base_color[3] + rest.base_color[3] * (1.0f - s.base_color_w),
+					}
+					: rest.base_color,
+				.emissive_factor = s.emissive_w > 0
+					? (float[3]){
+						s.emissive[0] + rest.emissive_factor[0] * (1.0f - s.emissive_w),
+						s.emissive[1] + rest.emissive_factor[1] * (1.0f - s.emissive_w),
+						s.emissive[2] + rest.emissive_factor[2] * (1.0f - s.emissive_w),
+					}
+					: rest.emissive_factor,
+				.emissive_strength = s.emissive_strength_w > 0
+					? s.emissive_strength + rest.emissive_strength * (1.0f - s.emissive_strength_w)
+					: rest.emissive_strength,
+				.roughness = s.roughness_w > 0
+					? s.roughness + rest.roughness * (1.0f - s.roughness_w)
+					: rest.roughness,
+				.metallic = s.metallic_w > 0
+					? s.metallic + rest.metallic * (1.0f - s.metallic_w)
+					: rest.metallic,
+			};
+			scene.set_material_anim(target.node, state);
+			any_active = true;
+		}
+		self.materials_driven = any_active;
+	};
 }
 
 <*

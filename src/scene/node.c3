@@ -201,6 +201,11 @@ struct Node
 	*>
 	uint morph;
 
+	// Index (+1) into this frame's `FrameBlock.material_anims` override buffer,
+	// written by `MeshPass.write_material_anims` from `Scene.material_anims`.
+	// Zero means no animated material override.
+	uint mat_anim;
+
 	<*
 	 Whether the compute pass poses this node's vertices instead of the vertex
 	 shader — `instantiate({ skinning: 'compute' })`.

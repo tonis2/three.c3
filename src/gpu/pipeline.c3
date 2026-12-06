@@ -304,6 +304,33 @@ struct SkinJoint
 }
 
 <*
+ Per-instance animated material overrides driven by `KHR_animation_pointer`.
+
+ Written per animated node per frame by `MeshPass.write_material_anims` and
+ pointed at by `FrameBlock.material_anims`. An instance names its entry with
+ `Instance.mat_anim` (plus one; zero means no override), so two copies of one
+ mesh animating at different phases stay in one instanced draw call.
+*>
+const uint MAT_ANIM_UV         = 1;
+const uint MAT_ANIM_BASE_COLOR = 2;
+const uint MAT_ANIM_EMISSIVE   = 4;
+const uint MAT_ANIM_ROUGHNESS  = 8;
+const uint MAT_ANIM_METALLIC   = 16;
+
+struct MaterialAnim
+{
+	// Precomposed 2x3 affine KHR_texture_transform matrix (scale, rotation, offset):
+	// u' = uv.x * uv_row0.x + uv.y * uv_row0.y + uv_row0.z
+	// v' = uv.x * uv_row1.x + uv.y * uv_row1.y + uv_row1.z
+	float[4] uv_row0;
+	float[4] uv_row1;
+	float[4] base_color; // linear RGBA when `flags & MAT_ANIM_BASE_COLOR`
+	float[4] emissive;   // linear RGB * strength (w unused) when `flags & MAT_ANIM_EMISSIVE`
+	float[4] surface;    // x roughness, y metallic, zw unused
+	uint flags;
+}
+
+<*
  What every draw in a frame shares. One per frame in flight, written before
  recording and read through `MeshPush.frame`.
 *>
@@ -436,6 +463,9 @@ struct FrameBlock
 	// frame block that never filled it reads, scans every light instead.
 	uint[4] directional_lights;
 	FrameSun sun;
+	// This frame's per-instance animated material overrides — `MeshPass.write_material_anims`.
+	// Zero when no node has an active material pointer animation.
+	MaterialAnim* material_anims;
 }
 
 <*
@@ -827,9 +857,10 @@ $assert ShadowPush::size == 96 : "the shadow push block moved off its pinned siz
 // boundary after `relief` ends at 404 and the four bytes between are padding —
 // not a field and not part of the wire format, which is why the new field is last.
 $assert DrawRecord::size == 416 : "DrawRecord moved off its pinned size";
-$assert FrameBlock::size == 624 : "FrameBlock moved off its pinned size";
+$assert FrameBlock::size == 632 : "FrameBlock moved off its pinned size";
 $assert Light::size == 80 : "Light moved off its pinned size";
-$assert Instance::size == 180 : "Instance moved off its pinned size";
+$assert Instance::size == 184 : "Instance moved off its pinned size";
+$assert MaterialAnim::size == 84 : "MaterialAnim moved off its pinned size";
 $assert SkinnedVertex::size == 24 : "SkinnedVertex moved off its pinned size";
 $assert MorphDelta::size == 24 : "MorphDelta moved off its pinned size";
 $assert SkinJoint::size == 32 : "SkinJoint moved off its pinned size";
@@ -925,6 +956,7 @@ const PushFieldLayout[*] FRAME_BLOCK_FIELDS = {
 	{ "view_rect", 400, 16 },
 	{ "directional_lights", 416, 16 },
 	{ "sun", 432, 192 },
+	{ "material_anims", 624, 8 },
 };
 
 <*
@@ -1117,6 +1149,8 @@ fn SceneTone display_tone(ToneMap mode)
 const uint SCENE_TONE_SPEC_ID = 120;
 // `SURFACE_ALPHA_COVERAGE`'s, from `PipelineState.coverage`.
 const uint ALPHA_COVERAGE_SPEC_ID = 121;
+// `SURFACE_MATERIAL_ANIM`'s, from `SKIP_MATERIAL_ANIM`.
+const uint MATERIAL_ANIM_SPEC_ID = 122;
 
 // What a frame may leave out of the mesh shader. A mobile GPU pays in registers
 // for every branch a shader has, taken or not, so a scene without any area
@@ -1167,6 +1201,9 @@ const uint SKIP_RELIEF             = 65536;
 const uint SKIP_STOCHASTIC         = 131072;
 const uint SKIP_EXTRA_MAPS         = 262144;
 const uint SKIP_BASE_MAP           = 524288;
+// Per-material `KHR_animation_pointer` override path: compiled out on materials
+// with no active animated nodes this frame.
+const uint SKIP_MATERIAL_ANIM      = 1048576;
 // The shaders' `LIGHTS_*`, `SURFACE_*`, `SHADOW_*`, `POSE_VERTICES`, and `VERTEX_SKIN`
 // constants are `@spec(100)` onwards, in the order of the bits above.
 const uint FEATURE_SPEC_ID         = 100;
@@ -1747,10 +1784,10 @@ fn MeshPipeline? MeshPipeline.init(
 	defer module_handle.free(gpu.handle);
 
 	vk::PipelineShaderStageCreateInfo[2] stages = draw_stages(module_handle);
-	// Each feature constant on unless its bit is set, then the tone and the
-	// coverage. A module without them ignores the entries.
-	uint[SHADER_FEATURES + 2] kept;
-	vk::SpecializationMapEntry[SHADER_FEATURES + 2] entries;
+	// Each feature constant on unless its bit is set, then the tone, coverage,
+	// and per-instance material animation. A module without them ignores the entries.
+	uint[SHADER_FEATURES + 3] kept;
+	vk::SpecializationMapEntry[SHADER_FEATURES + 3] entries;
 	foreach (i, &entry : entries[:SHADER_FEATURES])
 	{
 		kept[i] = (state.skip_features & (1u << i)) == 0 ? 1 : 0;
@@ -1762,6 +1799,9 @@ fn MeshPipeline? MeshPipeline.init(
 	kept[SHADER_FEATURES + 1] = state.coverage ? 1 : 0;
 	entries[SHADER_FEATURES + 1] = { .constantID = ALPHA_COVERAGE_SPEC_ID,
 		.offset = (uint)((SHADER_FEATURES + 1) * uint::size), .size = uint::size };
+	kept[SHADER_FEATURES + 2] = (state.skip_features & SKIP_MATERIAL_ANIM) == 0 ? 1 : 0;
+	entries[SHADER_FEATURES + 2] = { .constantID = MATERIAL_ANIM_SPEC_ID,
+		.offset = (uint)((SHADER_FEATURES + 2) * uint::size), .size = uint::size };
 	vk::SpecializationInfo lights = {
 		.mapEntryCount = entries.len,
 		.pMapEntries = &entries[0],
@@ -2588,7 +2628,7 @@ fn PushFieldLayout[] copy_contract(PushFieldLayout[] contract) @local
  @param [&in] base : "A pipeline `acquire` handed out"
  @param tone : "What the variant writes"
  @param coverage : "The alpha test as sample coverage: `PipelineState.coverage`"
- @require (skip_features & ~(SKIP_ALL_FEATURES | SKIP_ALPHA_TEST | SKIP_RECEIVER_PLANE | SKIP_POSE | SKIP_SPECULAR | SKIP_VERTEX_SKIN | SKIP_RELIEF | SKIP_STOCHASTIC | SKIP_EXTRA_MAPS | SKIP_BASE_MAP)) == 0 : "Unknown feature bits"
+ @require (skip_features & ~(SKIP_ALL_FEATURES | SKIP_ALPHA_TEST | SKIP_RECEIVER_PLANE | SKIP_POSE | SKIP_SPECULAR | SKIP_VERTEX_SKIN | SKIP_RELIEF | SKIP_STOCHASTIC | SKIP_EXTRA_MAPS | SKIP_BASE_MAP | SKIP_MATERIAL_ANIM)) == 0 : "Unknown feature bits"
 
  @return "`base` itself when it already leaves out exactly those features, writes that tone and cuts that way"
 *>
