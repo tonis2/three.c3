@@ -285,14 +285,9 @@ fn uint primitive_triangles(gltf::Gltf* doc, gltf::Primitive primitive) @local
 *>
 fn void widen(InventoryEntry* entry, gltf::Gltf* doc, gltf::Primitive primitive) @local
 {
-	sz? positions = primitive.attributes.get("POSITION");
-	if (catch positions) return;
-
-	gltf::Accessor accessor = doc.accessors[positions];
-	Vec3 low                = { accessor.min[0], accessor.min[1], accessor.min[2] };
-	Vec3 high               = { accessor.max[0], accessor.max[1], accessor.max[2] };
-
-	union_into(&entry.bounds, &entry.has_bounds, { .min = low, .max = high });
+	if (!primitive.attributes.has_key("POSITION")) return;
+	gltf::Aabb box = doc.primitive_aabb(primitive);
+	union_into(&entry.bounds, &entry.has_bounds, { .min = box.min, .max = box.max });
 }
 
 <*

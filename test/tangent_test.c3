@@ -29,6 +29,8 @@ import vk;
 import image;
 import gltf;
 import std::core::test;
+import std::io::file;
+import std::math;
 
 const uint W = 120;
 const uint H = 90;
@@ -234,4 +236,99 @@ fn void the_derived_frame_tilts_toward_v_on_both_uv_conventions() @test
 		test::@check(glb > 200, "a glTF plane's map tilts toward +y with its bitangent, got %d", glb);
 		test::@check(made > 150, "and a generated plane's does the same, got %d", made);
 	};
+}
+
+<*
+ KHR_mesh_quantization streams (SHORT normalized POSITION with stride 8, ICHAR NORMAL/TANGENT,
+ USHORT TEXCOORD_0) decode back to unit-range floats and dequantized AABB bounds.
+*>
+fn void quantized_attributes_and_bounds_decode_accurately() @test
+{
+	const String PATH = "/tmp/three_quantize_roundtrip.glb";
+	defer (void)file::delete(PATH);
+
+	gltf::GltfBuilder b = gltf::builder(mem);
+	defer b.free();
+	b.require_extension("KHR_mesh_quantization");
+
+	// 3 vertices forming a right triangle in XY, packed with 4-byte-aligned strides.
+	short[12] pos_q = {
+		-32767, -16384, 0, 0,
+		 32767, -16384, 0, 0,
+		     0,  32767, 0, 0,
+	};
+	ichar[12] norm_q = {
+		0, 0, 127, 0,
+		0, 0, 127, 0,
+		0, 0, 127, 0,
+	};
+	ushort[6] uv_q = {
+		    0,     0,
+		65535,     0,
+		32768, 65535,
+	};
+	ichar[12] tan_q = {
+		127, 0, 0, 127,
+		127, 0, 0, 127,
+		127, 0, 0, 127,
+	};
+	ushort[3] idx_q = { 0, 1, 2 };
+
+	uint bv_pos = b.add_view(((char*)&pos_q)[:pos_q.len * short::size], target: gltf::ARRAY_BUFFER_TARGET, stride: 8);
+	uint bv_nrm = b.add_view(((char*)&norm_q)[:norm_q.len], target: gltf::ARRAY_BUFFER_TARGET, stride: 4);
+	uint bv_uv  = b.add_view(((char*)&uv_q)[:uv_q.len * ushort::size], target: gltf::ARRAY_BUFFER_TARGET);
+	uint bv_tan = b.add_view(((char*)&tan_q)[:tan_q.len], target: gltf::ARRAY_BUFFER_TARGET);
+	uint bv_idx = b.add_view(((char*)&idx_q)[:idx_q.len * ushort::size], target: gltf::ELEMENT_ARRAY_BUFFER_TARGET);
+
+	uint acc_pos = b.add_accessor(bv_pos, gltf::DataType.SHORT, gltf::AccessorType.VEC3, 3, normalized: true);
+	b.accessors[acc_pos].has_bounds = true;
+	b.accessors[acc_pos].min[0] = -32767.0f;
+	b.accessors[acc_pos].min[1] = -16384.0f;
+	b.accessors[acc_pos].min[2] = 0.0f;
+	b.accessors[acc_pos].max[0] = 32767.0f;
+	b.accessors[acc_pos].max[1] = 32767.0f;
+	b.accessors[acc_pos].max[2] = 0.0f;
+	uint acc_nrm = b.add_accessor(bv_nrm, gltf::DataType.ICHAR, gltf::AccessorType.VEC3, 3, normalized: true);
+	uint acc_uv  = b.add_accessor(bv_uv, gltf::DataType.USHORT, gltf::AccessorType.VEC2, 3, normalized: true);
+	uint acc_tan = b.add_accessor(bv_tan, gltf::DataType.ICHAR, gltf::AccessorType.VEC4, 3, normalized: true);
+	uint acc_idx = b.add_accessor(bv_idx, gltf::DataType.USHORT, gltf::AccessorType.SCALAR, 3);
+
+	gltf::WriteAttribute[4] attrs = {
+		{ .name = "POSITION",   .accessor = acc_pos },
+		{ .name = "NORMAL",     .accessor = acc_nrm },
+		{ .name = "TEXCOORD_0", .accessor = acc_uv },
+		{ .name = "TANGENT",    .accessor = acc_tan },
+	};
+	uint m = b.add_mesh("qtri");
+	b.add_primitive(m, attrs[..], indices: (int)acc_idx);
+	uint node = b.add_node("qnode", mesh: (int)m);
+	b.add_root(node);
+	b.save_glb(PATH)!!;
+
+	three::Renderer* renderer = device::borrow(W, H);
+	defer device::release();
+
+	three::AssetId id = renderer.pass.assets.load(&renderer.gpu, PATH)!!;
+	three::Asset* asset = renderer.pass.assets.slot(id);
+	test::@check(asset.meshes.len() == 1, "expected 1 quantized mesh, got %d", asset.meshes.len());
+
+	three::GpuMesh* gm = &asset.meshes[0];
+	test::@check(math::abs(gm.bounds.min.x - (-1.0f)) < 1e-4f, "min.x = %f", gm.bounds.min.x);
+	test::@check(math::abs(gm.bounds.min.y - (-0.5f)) < 1e-4f, "min.y = %f", gm.bounds.min.y);
+	test::@check(math::abs(gm.bounds.max.x - 1.0f) < 1e-4f, "max.x = %f", gm.bounds.max.x);
+	test::@check(math::abs(gm.bounds.max.y - 1.0f) < 1e-4f, "max.y = %f", gm.bounds.max.y);
+
+	three::GeometryBuilder geometry;
+	geometry.init();
+	defer geometry.free();
+	gltf::Primitive primitive = asset.stream.gltf.meshes[gm.gltf_mesh].primitives[gm.gltf_primitive];
+	test::@check(three::read_primitive_streams(&asset.stream, primitive, &geometry), "positions decoded");
+	test::@check(geometry.positions.len() == 3, "3 positions");
+	test::@check(math::abs(geometry.positions[0].x - (-1.0f)) < 1e-4f, "v0.x = %f", geometry.positions[0].x);
+	test::@check(math::abs(geometry.positions[0].y - (-0.5f)) < 1e-4f, "v0.y = %f", geometry.positions[0].y);
+	test::@check(math::abs(geometry.positions[2].y - 1.0f) < 1e-4f, "v2.y = %f", geometry.positions[2].y);
+	test::@check(geometry.normals.len() == 3 && math::abs(geometry.normals[0].z - 1.0f) < 1e-4f, "normal.z");
+	test::@check(geometry.uvs.len() == 3 && math::abs(geometry.uvs[2].x - 0.5f) < 1e-3f, "uv2.x");
+	test::@check(math::abs(geometry.uvs[2].y - 1.0f) < 1e-4f, "uv2.y");
+	test::@check(geometry.tangents.len() == 3 && math::abs(geometry.tangents[0].x - 1.0f) < 1e-4f, "tan.x");
 }

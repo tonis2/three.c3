@@ -4172,8 +4172,8 @@ fn void? read_morph_targets(Gpu* gpu, gltf::GltfStream* stream, gltf::Primitive 
 			// covers and leaves the rest where they are, which is visible and local
 			// rather than a read past the buffer.
 			if (i >= position.count) break;
-			deltas[base + i].position = stream.@cast_buffer(position, i, Vec3);
-			if (has_normal) deltas[base + i].normal = stream.@cast_buffer(normal, i, Vec3);
+			deltas[base + i].position = stream.read_vec3(position, i);
+			if (has_normal) deltas[base + i].normal = stream.read_vec3(normal, i);
 		}
 	}
 
@@ -4205,8 +4205,8 @@ fn void grow_bounds_by_morph(gltf::GltfStream* stream, gltf::Primitive primitive
 
 		for (uint axis = 0; axis < 3; axis++)
 		{
-			float low  = math::abs((float)position.min[axis]);
-			float high = math::abs((float)position.max[axis]);
+			float low  = math::abs(position.dequantize_component((float)position.min[axis]));
+			float high = math::abs(position.dequantize_component((float)position.max[axis]));
 			float most = low > high ? low : high;
 			if (most > reach[axis]) reach[axis] = most;
 		}
