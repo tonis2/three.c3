@@ -18,6 +18,7 @@ const uint OCC_WIDTH = 128;
 const uint OCC_HEIGHT = 64;
 const uint OCC_MIP_LEVELS = 7;
 const uint OCC_TOTAL_TEXELS = 10922;
+const uint OCC_MIN_MIP_TEXELS = OCC_TOTAL_TEXELS - OCC_WIDTH * OCC_HEIGHT;
 const uint OCC_MAX_VIEWS = 2;
 const uint OCC_MAX_MESH_TRIS = 256;
 
@@ -42,6 +43,9 @@ struct OcclusionBuffer
 	uint view_count;
 	Matrix4f[OCC_MAX_VIEWS] view_projections;
 	float[OCC_MAX_VIEWS * OCC_TOTAL_TEXELS] pyramid;
+	// Mips 1..6 of a parallel min-depth Hi-Z pyramid (mip 0 is shared with `pyramid`),
+	// used by `may_box_be_occluded` to skip GPU cluster culling on unoccluded buckets.
+	float[OCC_MAX_VIEWS * OCC_MIN_MIP_TEXELS] min_pyramid;
 	uint rasterized_occluders;
 	uint rasterized_tris;
 }
@@ -66,13 +70,16 @@ fn void OcclusionBuffer.begin(&self, Matrix4f[] views)
 }
 
 <*
- Downsamples the base 128x64 depth buffer into a 7-level max-depth Hi-Z pyramid for every view.
+ Downsamples the base 128x64 depth buffer into 7-level max-depth and min-depth Hi-Z pyramids
+ for every active view.
 *>
 fn void OcclusionBuffer.build_pyramids(&self)
 {
+	const uint BASE_TEXELS = OCC_WIDTH * OCC_HEIGHT;
 	for (uint v = 0; v < self.view_count; v++)
 	{
 		float* pyr = &self.pyramid[(sz)v * OCC_TOTAL_TEXELS];
+		float* min_pyr = &self.min_pyramid[(sz)v * OCC_MIN_MIP_TEXELS];
 		for (uint mip = 1; mip < OCC_MIP_LEVELS; mip++)
 		{
 			uint pw = OCC_MIP_WIDTHS[mip - 1];
@@ -80,18 +87,26 @@ fn void OcclusionBuffer.build_pyramids(&self)
 			uint h = OCC_MIP_HEIGHTS[mip];
 			float* src = &pyr[OCC_MIP_OFFSETS[mip - 1]];
 			float* dst = &pyr[OCC_MIP_OFFSETS[mip]];
+			float* min_src = mip == 1 ? pyr : &min_pyr[OCC_MIP_OFFSETS[mip - 1] - BASE_TEXELS];
+			float* min_dst = &min_pyr[OCC_MIP_OFFSETS[mip] - BASE_TEXELS];
 			for (uint y = 0; y < h; y++)
 			{
 				uint sy = y * 2;
 				float* row0 = &src[(sz)sy * pw];
 				float* row1 = &src[(sz)(sy + 1) * pw];
 				float* out = &dst[(sz)y * w];
+				float* mrow0 = &min_src[(sz)sy * pw];
+				float* mrow1 = &min_src[(sz)(sy + 1) * pw];
+				float* mout = &min_dst[(sz)y * w];
 				for (uint x = 0; x < w; x++)
 				{
 					uint sx = x * 2;
 					float a = math::max(row0[sx], row0[sx + 1]);
 					float b = math::max(row1[sx], row1[sx + 1]);
 					out[x] = math::max(a, b);
+					float ma = math::min(mrow0[sx], mrow0[sx + 1]);
+					float mb = math::min(mrow1[sx], mrow1[sx + 1]);
+					mout[x] = math::min(ma, mb);
 				}
 			}
 		}
@@ -290,6 +305,100 @@ fn bool OcclusionBuffer.is_corners_occluded_in_view(&self, uint view, Vec3[] cor
 
 	// Small depth bias prevents coplanar or touching objects from self-occluding.
 	return min_z > max_occ + 1e-4f;
+}
+
+<*
+ Returns true if any part of `box` could possibly sit behind a rasterized occluder in
+ every active view. Used to avoid dispatching GPU cluster/instance occlusion work on
+ buckets whose screen footprint has no occluder in front of them.
+*>
+fn bool OcclusionBuffer.may_box_be_occluded(&self, collision::Aabb3 box)
+{
+	if (self.view_count == 0 || self.rasterized_occluders == 0) return false;
+
+	Vec3[8] corners = {
+		{ box.min.x, box.min.y, box.min.z },
+		{ box.max.x, box.min.y, box.min.z },
+		{ box.min.x, box.max.y, box.min.z },
+		{ box.max.x, box.max.y, box.min.z },
+		{ box.min.x, box.min.y, box.max.z },
+		{ box.max.x, box.min.y, box.max.z },
+		{ box.min.x, box.max.y, box.max.z },
+		{ box.max.x, box.max.y, box.max.z },
+	};
+
+	for (uint v = 0; v < self.view_count; v++)
+	{
+		if (!self.may_corners_be_occluded_in_view(v, corners[..])) return false;
+	}
+	return true;
+}
+
+fn bool OcclusionBuffer.may_corners_be_occluded_in_view(&self, uint view, Vec3[] corners)
+{
+	const uint BASE_TEXELS = OCC_WIDTH * OCC_HEIGHT;
+	Matrix4f vp = self.view_projections[view];
+	float min_x = 1e30f;
+	float max_x = -1e30f;
+	float min_y = 1e30f;
+	float max_y = -1e30f;
+	float max_z = 0.0f;
+
+	foreach (p : corners)
+	{
+		float[<4>] c = project_clip(vp, p);
+		// A box straddling the near plane may project across any screen cell; stay conservative.
+		if (c[3] <= 1e-4f || c[2] <= 0.0f) return true;
+		float inv_w = 1.0f / c[3];
+		float sx = (c[0] * inv_w * 0.5f + 0.5f) * (float)OCC_WIDTH;
+		float sy = (c[1] * inv_w * 0.5f + 0.5f) * (float)OCC_HEIGHT;
+		float sz_ndc = c[2] * inv_w;
+		if (sx < min_x) min_x = sx;
+		if (sx > max_x) max_x = sx;
+		if (sy < min_y) min_y = sy;
+		if (sy > max_y) max_y = sy;
+		if (sz_ndc > max_z) max_z = sz_ndc;
+	}
+
+	if (max_x <= 0.0f || min_x >= (float)OCC_WIDTH || max_y <= 0.0f || min_y >= (float)OCC_HEIGHT)
+	{
+		return true;
+	}
+
+	int x0 = math::clamp((int)math::floor(min_x) - 1, 0, (int)OCC_WIDTH - 1);
+	int x1 = math::clamp((int)math::ceil(max_x), x0, (int)OCC_WIDTH - 1);
+	int y0 = math::clamp((int)math::floor(min_y) - 1, 0, (int)OCC_HEIGHT - 1);
+	int y1 = math::clamp((int)math::ceil(max_y), y0, (int)OCC_HEIGHT - 1);
+
+	uint span = (uint)math::max(x1 - x0 + 1, y1 - y0 + 1);
+	uint mip = 0;
+	while (mip + 1 < OCC_MIP_LEVELS && span > 2)
+	{
+		span = (span + 1) >> 1;
+		mip++;
+	}
+
+	uint mw = OCC_MIP_WIDTHS[mip];
+	uint mh = OCC_MIP_HEIGHTS[mip];
+	uint mx0 = (uint)x0 >> mip;
+	uint mx1 = math::min((uint)x1 >> mip, mw - 1);
+	uint my0 = (uint)y0 >> mip;
+	uint my1 = math::min((uint)y1 >> mip, mh - 1);
+
+	float* level = mip == 0
+		? &self.pyramid[(sz)view * OCC_TOTAL_TEXELS]
+		: &self.min_pyramid[(sz)view * OCC_MIN_MIP_TEXELS + (sz)(OCC_MIP_OFFSETS[mip] - BASE_TEXELS)];
+	float min_occ = 1.0f;
+	for (uint y = my0; y <= my1; y++)
+	{
+		float* row = &level[(sz)y * mw];
+		for (uint x = mx0; x <= mx1; x++)
+		{
+			if (row[x] < min_occ) min_occ = row[x];
+		}
+	}
+
+	return min_occ < max_z - 1e-4f;
 }
 
 fn float[<4>] project_clip(Matrix4f m, Vec3 p) @local @inline

@@ -102,6 +102,10 @@ struct GpuLimits
 	// supported. Read here so a device that cannot do it fails by name.
 	bool shader_draw_parameters;
 	bool fill_mode_non_solid;
+	// Core Vulkan 1.0 indirect features enabled when the physical device supports them.
+	bool multi_draw_indirect;
+	bool draw_indirect_first_instance;
+	uint max_draw_indirect_count;
 	uint max_push_constants_size;
 	// What bounds `MATERIAL_TEXTURE_LIMIT`, read so the sum in its header can be
 	// checked against a real device rather than only against the spec's mandatory
@@ -748,6 +752,9 @@ fn Gpu? Gpu.init(&self, vk::Instance instance, vk::SurfaceKHR surface, bool vali
 		.push_descriptor = push_descriptor.maxPushDescriptors > 0,
 		.shader_draw_parameters = v11.shaderDrawParameters == vk::TRUE,
 		.fill_mode_non_solid = features.features.fillModeNonSolid == vk::TRUE,
+		.multi_draw_indirect = features.features.multiDrawIndirect == vk::TRUE,
+		.draw_indirect_first_instance = features.features.drawIndirectFirstInstance == vk::TRUE,
+		.max_draw_indirect_count = properties.limits.maxDrawIndirectCount,
 		.max_push_constants_size = properties.limits.maxPushConstantsSize,
 		.max_per_stage_samplers = properties.limits.maxPerStageDescriptorSamplers,
 		.max_per_stage_sampled_images = properties.limits.maxPerStageDescriptorSampledImages,

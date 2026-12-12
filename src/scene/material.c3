@@ -168,6 +168,10 @@ fn MaterialBinding? built_in_map_from(int row)
 	return map;
 }
 
+// `material.renderOrder` bounds — explicit draw-order bands within the opaque pass.
+const int RENDER_ORDER_MIN = -128;
+const int RENDER_ORDER_MAX = 127;
+
 // `material.heightScale` and `material.parallaxSteps` on a material nobody set
 // them on: five centimetres of relief, and a march of at most sixteen steps.
 const float DEFAULT_HEIGHT_SCALE = 0.05f;
@@ -523,6 +527,8 @@ struct Material
 	bool cast_shadow_off;
 	// Ignore the mesh's own `base_color` RGB factor and use white instead (e.g. for baked textures).
 	bool replace_base_color;
+	// Opaque pass draw-order band (`RENDER_ORDER_MIN..RENDER_ORDER_MAX`, default 0; lower draws earlier).
+	int render_order;
 }
 
 <*

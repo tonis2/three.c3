@@ -1328,6 +1328,7 @@ export class LayeredMaterial extends ShaderMaterial {
 			...(options.roughness !== undefined ? { roughness: options.roughness } : {}),
 			...(options.metalness !== undefined ? { metalness: options.metalness } : {}),
 			...(options.reflectance !== undefined ? { reflectance: options.reflectance } : {}),
+			...(options.renderOrder !== undefined ? { renderOrder: options.renderOrder } : {}),
 		});
 
 		// The base map goes through the inherited `map` setter rather than through
@@ -1445,6 +1446,7 @@ export class LayeredMaterial extends ShaderMaterial {
 		if (variants.length > 0) made.uvVariants = variants;
 		if (this.stochastic) made.stochastic = true;
 		if (!this.castShadow) made.castShadow = false;
+		if (this.renderOrder !== 0) made.renderOrder = this.renderOrder;
 
 		// A swap made after construction, carried only where the clone's slot
 		// started from the same image: a slot `changes` refilled keeps the new one.

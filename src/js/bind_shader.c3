@@ -52,6 +52,8 @@ fn void? JsRuntime.bind_shader_verbs(&self, js::Value host)
 	self.js.@bind(host, "setCullDensity", &js_set_cull_density, self)!;
 	self.js.@bind(host, "getCullDensity", &js_get_cull_density, self)!;
 	self.js.@bind(host, "setCullDensityTransform", &js_set_cull_density_transform, self)!;
+	self.js.@bind(host, "setRenderOrder", &js_set_render_order, self)!;
+	self.js.@bind(host, "getRenderOrder", &js_get_render_order, self)!;
 	self.js.@bind(host, "bakeMeshTexture", &js_bake_mesh_texture, self)!;
 	self.js.@bind(host, "setMaterial", &js_set_material, self)!;
 	self.js.@bind(host, "disposeMaterial", &js_dispose_material, self)!;
@@ -677,6 +679,26 @@ fn void? js_set_cull_density(JsRuntime* self, uint index, double density)
 }
 
 fn double js_get_cull_density(JsRuntime* self, uint index) => (double)self.pass.material_cull_density(index);
+
+<*
+ `material.renderOrder = order` — explicit opaque pass draw-order band (`-128..127`, lower draws earlier).
+
+ @return? js::THREW
+*>
+fn void? js_set_render_order(JsRuntime* self, uint index, double order)
+{
+	if (!math::is_finite(order))
+	{
+		return self.js.fail("material.renderOrder wants a finite number")~;
+	}
+	int clamped = (int)math::clamp(math::round(order), (double)RENDER_ORDER_MIN, (double)RENDER_ORDER_MAX);
+	if (catch self.pass.set_material_render_order(index, clamped))
+	{
+		return self.js.fail("that material is not in this context")~;
+	}
+}
+
+fn int js_get_render_order(JsRuntime* self, uint index) => self.pass.material_render_order(index);
 
 <*
  `material.setCullDensityTransform(anchored, px, py, pz, c, s, invScale)` — sets or clears

@@ -2,12 +2,16 @@
  GPU compute culling pass (`shaders/cull_clusters.shady` and `shaders/cull_instances.shady`).
 
  Runs during `MeshPass.prepare` before the render pass opens:
- - Large opaque single-instance meshes (`cluster_count >= 4`, no custom vertex body)
-   cull 64-triangle spatial clusters against stereo frustums, `CullVolume`, stereo
-   normal cones (FrontSide), and the uploaded 128x64 software occlusion Hi-Z pyramid,
-   compacting surviving indices into a per-slot uint32 index buffer.
- - Instanced rigid buckets using `material.cullDensity < 1` cull and compact surviving
-   `Instance` records on the GPU before vertex shading.
+ - Opaque rigid meshes (`cluster_count >= GPU_CLUSTER_CULL_MIN` for single-instance, or
+   `cluster_count >= GPU_CLUSTER_MULTI_MIN` with `visible <= GPU_CLUSTER_MULTI_MAX_INST`
+   when `multiDrawIndirect` + `drawIndirectFirstInstance` are supported) cull 64-triangle
+   spatial clusters in one unified compute dispatch against stereo frustums, `CullVolume`,
+   stereo normal cones (FrontSide), and the uploaded 128x64 software occlusion Hi-Z pyramid,
+   compacting surviving indices into a per-slot uint32 index buffer. Small wholly-inside
+   meshes with no active occluders skip compute dispatch when cluster culling would not pay.
+ - Large rigid non-alpha-blended instanced buckets (`visible >= GPU_INSTANCE_CULL_MIN`)
+   and any bucket using `material.cullDensity < 1` cull and compact surviving `Instance`
+   records on the GPU before vertex shading.
 
  Both paths emit standard Vulkan 1.0 `VkDrawIndexedIndirectCommand` entries drawn with
  `vkCmdDrawIndexedIndirect` in both the colour pass and depth prepass.
@@ -30,6 +34,13 @@ const uint CULL_INST_TILE_DENSITY     = 2;
 const uint CULL_INST_USE_DENSITY      = 4;
 
 const uint GPU_CLUSTER_CULL_MIN       = 4;
+const uint GPU_CLUSTER_BACKFACE_MIN   = 16;
+// Mobile tilers pay DRAM index-compaction bandwidth on cluster culling; only run
+// backface-cone-only culling on large meshes unless frustum/volume/occluders also clip.
+const uint GPU_CLUSTER_BACKFACE_MIN_TILER = 64;
+const uint GPU_CLUSTER_MULTI_MIN      = 8;
+const uint GPU_CLUSTER_MULTI_MAX_INST = 16;
+const uint GPU_INSTANCE_CULL_MIN      = 32;
 
 enum GpuCullKind : char
 {
@@ -42,6 +53,7 @@ struct BucketCull
 {
 	GpuCullKind kind;
 	uint indirect_index;
+	uint indirect_count;
 	uint index_offset;
 	ulong instance_address;
 }
@@ -54,6 +66,8 @@ struct GpuCull
 	vk::Memory[MAX_FRAMES_IN_FLIGHT] occ_buffers;
 	vk::Memory[MAX_FRAMES_IN_FLIGHT] indirect_buffers;
 	sz[MAX_FRAMES_IN_FLIGHT] indirect_capacity;
+	vk::Memory[MAX_FRAMES_IN_FLIGHT] cluster_job_buffers;
+	sz[MAX_FRAMES_IN_FLIGHT] cluster_job_capacity;
 	vk::Memory[MAX_FRAMES_IN_FLIGHT] index_buffers;
 	sz[MAX_FRAMES_IN_FLIGHT] index_capacity;
 	vk::Memory[MAX_FRAMES_IN_FLIGHT] instance_buffers;
@@ -66,6 +80,8 @@ struct GpuCull
 	uint clusters_culled_last;
 	uint instances_culled_last;
 	uint indirect_draws;
+	uint cluster_dispatches;
+	uint cluster_jobs;
 }
 
 fn void GpuCull.init(&self)
@@ -80,10 +96,12 @@ fn void GpuCull.free(&self, Gpu* gpu)
 		if (self.frame_buffers[i].buffer != null) self.frame_buffers[i].free();
 		if (self.occ_buffers[i].buffer != null) self.occ_buffers[i].free();
 		if (self.indirect_buffers[i].buffer != null) self.indirect_buffers[i].free();
+		if (self.cluster_job_buffers[i].buffer != null) self.cluster_job_buffers[i].free();
 		if (self.index_buffers[i].buffer != null) self.index_buffers[i].free();
 		if (self.instance_buffers[i].buffer != null) self.instance_buffers[i].free();
 		if (self.counter_buffers[i].buffer != null) self.counter_buffers[i].free();
 		self.indirect_capacity[i] = 0;
+		self.cluster_job_capacity[i] = 0;
 		self.index_capacity[i] = 0;
 		self.instance_capacity[i] = 0;
 	}
@@ -153,6 +171,8 @@ fn void? MeshPass.record_gpu_cull(&self, Gpu* gpu, vk::CommandBuffer cmd, uint s
 	self.gpu_cull.active = false;
 	self.gpu_cull.barrier_pending = false;
 	self.gpu_cull.indirect_draws = 0;
+	self.gpu_cull.cluster_dispatches = 0;
+	self.gpu_cull.cluster_jobs = 0;
 
 	bool had_dispatches = self.gpu_cull.slot_dispatched[slot];
 	self.gpu_cull.slot_dispatched[slot] = false;
@@ -177,10 +197,21 @@ fn void? MeshPass.record_gpu_cull(&self, Gpu* gpu, vk::CommandBuffer cmd, uint s
 	if (!self.multiview && self.prepared_views.len() > 0) return;
 
 	uint indirect_count = 0;
+	uint indirect_buckets = 0;
 	sz total_indices = 0;
 	sz total_instances = 0;
+	sz total_cluster_jobs = 0;
+	uint total_clusters = 0;
 	bool any_cluster = false;
 	bool any_instance = false;
+	bool any_needs_occ = false;
+
+	OcclusionBuffer* occ = self.scene.occlusion;
+	bool has_active_occ = occ != null && occ.rasterized_occluders > 0 && occ.view_count > 0;
+	uint backface_min = gpu.limits.is_tiler ? GPU_CLUSTER_BACKFACE_MIN_TILER : GPU_CLUSTER_BACKFACE_MIN;
+	bool can_multi_indirect = gpu.limits.multi_draw_indirect
+		&& gpu.limits.draw_indirect_first_instance
+		&& gpu.limits.max_draw_indirect_count >= GPU_CLUSTER_MULTI_MAX_INST;
 
 	@pool()
 	{
@@ -199,23 +230,50 @@ fn void? MeshPass.record_gpu_cull(&self, Gpu* gpu, vk::CommandBuffer cmd, uint s
 				if (mesh != null && material != null && !mesh.has_skin && mesh.morph_targets == 0
 					&& !is_soft && !is_preskinned)
 				{
-					if (material.blend == BlendMode.NONE && bucket.visible == 1
-						&& mesh.cluster_count >= GPU_CLUSTER_CULL_MIN
-						&& mesh.clusters.buffer != null && material.vertex.len == 0)
+					bool has_density = material.cull_density() < 1.0f;
+					bool cluster_eligible = material.blend == BlendMode.NONE
+						&& !has_density
+						&& mesh.clusters.buffer != null
+						&& material.vertex.len == 0
+						&& ((bucket.visible == 1 && mesh.cluster_count >= GPU_CLUSTER_CULL_MIN)
+							|| (can_multi_indirect && bucket.visible > 1
+								&& bucket.visible <= GPU_CLUSTER_MULTI_MAX_INST
+								&& mesh.cluster_count >= GPU_CLUSTER_MULTI_MIN));
+					if (cluster_eligible)
 					{
-						bc.kind = CLUSTERS;
-						bc.indirect_index = indirect_count++;
-						bc.index_offset = (uint)total_indices;
-						total_indices += mesh.index_count;
-						any_cluster = true;
+						bool can_backface = material.cull == CULL_MODE_BACK_BIT
+							&& !(bucket.visible == 1 && bucket.flipped_winding);
+						uint bucket_clusters = bucket.visible * mesh.cluster_count;
+						bool occ_worthwhile = has_active_occ && !bucket.has_occluder && bucket.may_be_occluded;
+						bool cluster_worthwhile = bucket.cull_intersect
+							|| occ_worthwhile
+							|| (can_backface && bucket_clusters >= backface_min);
+						if (cluster_worthwhile)
+						{
+							bc.kind = CLUSTERS;
+							bc.indirect_index = indirect_count;
+							bc.indirect_count = bucket.visible;
+							indirect_count += bucket.visible;
+							indirect_buckets++;
+							bc.index_offset = (uint)total_indices;
+							total_indices += (sz)mesh.index_count * (sz)bucket.visible;
+							total_cluster_jobs += bucket.visible;
+							total_clusters += bucket_clusters;
+							any_cluster = true;
+							if (occ_worthwhile) any_needs_occ = true;
+						}
 					}
-					else if (material.blend != BlendMode.ALPHA && material.cull_density() < 1.0f)
+					if (bc.kind == NONE && material.blend != BlendMode.ALPHA
+						&& (has_density || bucket.visible >= GPU_INSTANCE_CULL_MIN))
 					{
 						bc.kind = INSTANCES;
 						bc.indirect_index = indirect_count++;
+						bc.indirect_count = 1;
+						indirect_buckets++;
 						inst_offsets[i] = total_instances;
 						total_instances += bucket.visible;
 						any_instance = true;
+						if (has_active_occ && !bucket.has_occluder && bucket.may_be_occluded) any_needs_occ = true;
 					}
 				}
 			}
@@ -260,6 +318,12 @@ fn void? MeshPass.record_gpu_cull(&self, Gpu* gpu, vk::CommandBuffer cmd, uint s
 
 		grow_indirect_buffer(gpu, &self.gpu_cull.indirect_buffers[slot], &self.gpu_cull.indirect_capacity[slot],
 			indirect_count)!;
+		if (total_cluster_jobs > 0)
+		{
+			gpu.grow_slot_buffer(&self.gpu_cull.cluster_job_buffers[slot],
+				&self.gpu_cull.cluster_job_capacity[slot],
+				total_cluster_jobs, INITIAL_INSTANCES, CullClusterJob::size)!;
+		}
 		if (total_indices > 0)
 		{
 			grow_index_buffer(gpu, &self.gpu_cull.index_buffers[slot], &self.gpu_cull.index_capacity[slot],
@@ -279,11 +343,11 @@ fn void? MeshPass.record_gpu_cull(&self, Gpu* gpu, vk::CommandBuffer cmd, uint s
 			}
 		}
 
-		// Upload software occluder pyramid (~43 KB per view) when active this frame.
+		// Upload software occluder pyramid (~43 KB per view) only when at least one dispatched bucket
+		// actually overlaps a closer occluder in every active view.
 		ulong occ_addr = 0;
 		uint occ_views = 0;
-		OcclusionBuffer* occ = self.scene.occlusion;
-		if (occ != null && occ.rasterized_occluders > 0 && occ.view_count > 0)
+		if (has_active_occ && any_needs_occ)
 		{
 			if (self.gpu_cull.occ_buffers[slot].buffer == null)
 			{
@@ -358,13 +422,16 @@ fn void? MeshPass.record_gpu_cull(&self, Gpu* gpu, vk::CommandBuffer cmd, uint s
 			GpuMesh* mesh = self.assets.mesh(bucket.asset, bucket.mesh);
 			if (bc.kind == CLUSTERS)
 			{
-				cmds[bc.indirect_index] = {
-					.indexCount = 0,
-					.instanceCount = 1,
-					.firstIndex = bc.index_offset,
-					.vertexOffset = 0,
-					.firstInstance = 0,
-				};
+				for (uint k = 0; k < bc.indirect_count; k++)
+				{
+					cmds[bc.indirect_index + k] = {
+						.indexCount = 0,
+						.instanceCount = 1,
+						.firstIndex = bc.index_offset + k * mesh.index_count,
+						.vertexOffset = 0,
+						.firstInstance = k,
+					};
+				}
 			}
 			else
 			{
@@ -385,7 +452,9 @@ fn void? MeshPass.record_gpu_cull(&self, Gpu* gpu, vk::CommandBuffer cmd, uint s
 		if (any_cluster)
 		{
 			ulong index_base = self.gpu_cull.index_buffers[slot].address;
-			vk::cmdBindPipeline(cmd, PIPELINE_BIND_POINT_COMPUTE, self.gpu_cull.cluster_pipeline.handle);
+			CullClusterJob* jobs = (CullClusterJob*)self.gpu_cull.cluster_job_buffers[slot].data();
+			uint job_at = 0;
+			uint cluster_cursor = 0;
 			foreach (i, bucket : self.scene.buckets)
 			{
 				BucketCull bc = self.gpu_cull.buckets[i];
@@ -394,26 +463,45 @@ fn void? MeshPass.record_gpu_cull(&self, Gpu* gpu, vk::CommandBuffer cmd, uint s
 				Material* material = self.material(bucket.material);
 				uint flags = 0;
 				if (mesh.short_indices) flags |= CULL_CLUSTER_SHORT_INDICES;
-				if (material.cull == CULL_MODE_BACK_BIT && !bucket.flipped_winding) flags |= CULL_CLUSTER_BACKFACE;
-				if (bucket.has_occluder) flags |= CULL_CLUSTER_SKIP_OCC;
+				if (material.cull == CULL_MODE_BACK_BIT && !(bc.indirect_count == 1 && bucket.flipped_winding))
+				{
+					flags |= CULL_CLUSTER_BACKFACE;
+				}
+				if (bucket.has_occluder || !bucket.may_be_occluded) flags |= CULL_CLUSTER_SKIP_OCC;
 
-				CullClusterPush push = {
-					.frame = (CullFrame*)frame_addr,
-					.clusters = (MeshCluster*)mesh.clusters.address,
-					.src_indices = (uint*)mesh.indices.address,
-					.dst_indices = (uint*)(index_base + (ulong)bc.index_offset * uint::size),
-					.indirect_cmd = (uint*)(indirect_base + (ulong)bc.indirect_index * vk::DrawIndexedIndirectCommand::size),
-					.instance = (Instance*)(self.instance_address + (ulong)bucket.first * Instance::size),
-					.culled_counter = (uint*)counter_base,
-					.cluster_count = mesh.cluster_count,
-					.flags = flags,
-					.vol_slot = (uint)bucket.cull_volume,
-					.margin = material.bounds,
-				};
-				vk::cmdPushConstants(cmd, self.gpu_cull.cluster_pipeline.layout, SHADER_STAGE_COMPUTE_BIT, 0,
-					self.gpu_cull.cluster_pipeline.shader.push_size, &push);
-				vk::cmdDispatch(cmd, mesh.cluster_count, 1, 1);
+				for (uint k = 0; k < bc.indirect_count; k++)
+				{
+					jobs[job_at++] = {
+						.clusters = (MeshCluster*)mesh.clusters.address,
+						.src_indices = (uint*)mesh.indices.address,
+						.dst_indices = (uint*)(index_base + (ulong)(bc.index_offset + k * mesh.index_count) * uint::size),
+						.indirect_cmd = (uint*)(indirect_base + (ulong)(bc.indirect_index + k) * vk::DrawIndexedIndirectCommand::size),
+						.instance = (Instance*)(self.instance_address + (ulong)(bucket.first + k) * Instance::size),
+						.cluster_base = cluster_cursor,
+						.cluster_count = mesh.cluster_count,
+						.flags = flags,
+						.vol_slot = (uint)bucket.cull_volume,
+						.margin = material.bounds,
+					};
+					cluster_cursor += mesh.cluster_count;
+				}
 			}
+
+			vk::cmdBindPipeline(cmd, PIPELINE_BIND_POINT_COMPUTE, self.gpu_cull.cluster_pipeline.handle);
+			CullClusterPush push = {
+				.frame = (CullFrame*)frame_addr,
+				.jobs = (CullClusterJob*)self.gpu_cull.cluster_job_buffers[slot].address,
+				.culled_counter = (uint*)counter_base,
+				.job_count = job_at,
+				.total_clusters = cluster_cursor,
+			};
+			vk::cmdPushConstants(cmd, self.gpu_cull.cluster_pipeline.layout, SHADER_STAGE_COMPUTE_BIT, 0,
+				self.gpu_cull.cluster_pipeline.shader.push_size, &push);
+			uint groups_x = cluster_cursor <= 65535 ? cluster_cursor : 65535;
+			uint groups_y = (cluster_cursor + 65534) / 65535;
+			vk::cmdDispatch(cmd, groups_x, groups_y, 1);
+			self.gpu_cull.cluster_dispatches = 1;
+			self.gpu_cull.cluster_jobs = job_at;
 		}
 
 		if (any_instance)
@@ -435,9 +523,13 @@ fn void? MeshPass.record_gpu_cull(&self, Gpu* gpu, vk::CommandBuffer cmd, uint s
 				}
 				sphere[3] += material.bounds;
 
-				uint flags = CULL_INST_USE_DENSITY;
-				if (bucket.has_occluder) flags |= CULL_INST_SKIP_OCC;
-				if (material.cull_density_anchored) flags |= CULL_INST_TILE_DENSITY;
+				uint flags = 0;
+				if (material.cull_density() < 1.0f)
+				{
+					flags |= CULL_INST_USE_DENSITY;
+					if (material.cull_density_anchored) flags |= CULL_INST_TILE_DENSITY;
+				}
+				if (bucket.has_occluder || !bucket.may_be_occluded) flags |= CULL_INST_SKIP_OCC;
 
 				CullInstancePush push = {
 					.frame = (CullFrame*)frame_addr,
@@ -472,7 +564,7 @@ fn void? MeshPass.record_gpu_cull(&self, Gpu* gpu, vk::CommandBuffer cmd, uint s
 		self.gpu_cull.active = true;
 		self.gpu_cull.barrier_pending = true;
 		self.gpu_cull.slot_dispatched[slot] = true;
-		self.gpu_cull.indirect_draws = indirect_count;
+		self.gpu_cull.indirect_draws = indirect_buckets;
 	};
 }
 

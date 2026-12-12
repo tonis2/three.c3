@@ -756,19 +756,34 @@ struct CullFrame
 	uint _pad1;
 }
 
-struct CullClusterPush
+<*
+ One `(bucket, instance)` cluster-culling job read by `shaders/cull_clusters.shady`
+ in a single unified dispatch. 64 bytes, 8-byte aligned.
+*>
+struct CullClusterJob
 {
-	CullFrame* frame;
 	MeshCluster* clusters;
 	uint* src_indices;
 	uint* dst_indices;
 	uint* indirect_cmd;
 	Instance* instance;
-	uint* culled_counter;
+	uint cluster_base;
 	uint cluster_count;
 	uint flags;
 	uint vol_slot;
 	float margin;
+	uint _pad0;
+}
+
+$assert CullClusterJob::size == 64 : "CullClusterJob moved off its pinned 64-byte layout";
+
+struct CullClusterPush
+{
+	CullFrame* frame;
+	CullClusterJob* jobs;
+	uint* culled_counter;
+	uint job_count;
+	uint total_clusters;
 }
 
 struct CullInstancePush
@@ -794,9 +809,8 @@ const PushFieldLayout[*] CLUSTER_PUSH_FIELDS = {
 };
 
 const PushFieldLayout[*] CULL_CLUSTER_PUSH_FIELDS = {
-	{ "frame", 0, 8 }, { "clusters", 8, 8 }, { "src_indices", 16, 8 }, { "dst_indices", 24, 8 },
-	{ "indirect_cmd", 32, 8 }, { "instance", 40, 8 }, { "culled_counter", 48, 8 },
-	{ "cluster_count", 56, 4 }, { "flags", 60, 4 }, { "vol_slot", 64, 4 }, { "margin", 68, 4 },
+	{ "frame", 0, 8 }, { "jobs", 8, 8 }, { "culled_counter", 16, 8 },
+	{ "job_count", 24, 4 }, { "total_clusters", 28, 4 },
 };
 
 const PushFieldLayout[*] CULL_INSTANCE_PUSH_FIELDS = {

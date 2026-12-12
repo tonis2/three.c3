@@ -496,6 +496,17 @@ export class Material {
 		H.setReplaceBaseColor(this._index(), v);
 	}
 
+	// Explicit opaque draw-order band in [-128, 127] (default 0; lower draws earlier).
+	// Transparent materials stay in the back-to-front transparent pass.
+	get renderOrder() { return H.getRenderOrder(this._index()); }
+
+	set renderOrder(v) {
+		if (typeof v !== 'number' || !Number.isFinite(v)) {
+			throw new TypeError('material.renderOrder wants a finite number, not ' + String(v));
+		}
+		H.setRenderOrder(this._index(), Math.round(v));
+	}
+
 	// Deterministic GPU compute instance culling density in [0, 1] (default 1 = keep all).
 	// Values below 1 drop instances in compute before vertex shading and draw via indirect draw.
 	get cullDensity() { return H.getCullDensity(this._index()); }
@@ -538,6 +549,9 @@ export class Material {
 		}
 		if (options.cullDensity !== undefined) {
 			material.cullDensity = options.cullDensity;
+		}
+		if (options.renderOrder !== undefined) {
+			material.renderOrder = options.renderOrder;
 		}
 		// The intensity first, so a description that states both lands on the pair
 		// it wrote whichever order the setters read the other half back in.
@@ -612,6 +626,7 @@ export class Material {
 			emissiveIntensity: this.alive ? this.emissiveIntensity : null,
 			alphaTest: this.alive ? this.alphaTest : null,
 			castShadow: this.alive ? this.castShadow : null,
+			renderOrder: this.alive ? this.renderOrder : null,
 		};
 	}
 }

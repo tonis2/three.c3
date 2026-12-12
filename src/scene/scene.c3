@@ -269,11 +269,17 @@ struct Bucket
 	 compute splits it off into a draw call of its own. It is not a switch to flip
 	 on a hundred copies of a zombie.
 	*>
+	// Metadata captured during bucket coalescing for opaque sorting and GPU compute culling.
+	float min_depth;
+	int render_order;
 	bool preskinned;
-	// Metadata captured during bucket coalescing for GPU compute culling.
 	char cull_volume;
 	bool has_occluder;
 	bool flipped_winding;
+	bool cull_intersect;
+	bool may_be_occluded;
+	bool is_transparent;
+	char _pad;
 }
 
 <*
@@ -577,6 +583,10 @@ struct Draw @local
 	// body's vertices are its own, so the coalescing loop opens a bucket for one
 	// and closes it again immediately. See `Bucket.node`.
 	bool soft;
+	// Whether this draw straddled a frustum plane or CullVolume boundary rather than sitting wholly inside.
+	bool cull_intersect;
+	// Whether this draw's screen footprint overlaps any closer software occluder in every active view.
+	bool may_be_occluded;
 }
 
 <*
@@ -695,6 +705,8 @@ struct Scene
 	bool occlusion_culling;
 	// GPU compute cluster/instance culling toggle (default true).
 	bool gpu_culling;
+	// Coarse front-to-back opaque bucket sorting toggle (default true).
+	bool opaque_front_to_back;
 	uint occluder_count;
 	uint occluded;
 	uint occluded_last_frame;
@@ -983,6 +995,7 @@ fn Scene* Scene.init(&self)
 	self.cull = true;
 	self.occlusion_culling = true;
 	self.gpu_culling = true;
+	self.opaque_front_to_back = true;
 	self.lod_bias = 1.0f;
 	self.started = true;
 	self.root = self.create_slot(NO_NODE, NO_ASSET, NO_MESH, "root");
@@ -3214,6 +3227,25 @@ fn bool cull_volume_contains(ResolvedCullVolume* vol, collision::Aabb3 box) @loc
 	}
 }
 
+fn bool cull_volume_fully_contains(ResolvedCullVolume* vol, collision::Aabb3 box) @local @inline
+{
+	switch (vol.shape)
+	{
+		case NONE:
+			return true;
+		case SPHERE:
+			float dx = math::max(math::abs(box.min.x - vol.center.x), math::abs(box.max.x - vol.center.x));
+			float dy = math::max(math::abs(box.min.y - vol.center.y), math::abs(box.max.y - vol.center.y));
+			float dz = math::max(math::abs(box.min.z - vol.center.z), math::abs(box.max.z - vol.center.z));
+			return dx * dx + dy * dy + dz * dz <= vol.radius_sq;
+		case CYLINDER:
+			if (vol.y_min <= vol.y_max && (box.min.y < vol.y_min || box.max.y > vol.y_max)) return false;
+			float dx = math::max(math::abs(box.min.x - vol.center.x), math::abs(box.max.x - vol.center.x));
+			float dz = math::max(math::abs(box.min.z - vol.center.z), math::abs(box.max.z - vol.center.z));
+			return dx * dx + dz * dz <= vol.radius_sq;
+	}
+}
+
 // Extracts |P[1][1]| from a column-major view-projection matrix, invariant to
 // off-axis XR projection shifts. Returns 0 for orthographic or degenerate matrices.
 fn float projection_y_scale(Matrix4f vp) @local
@@ -3288,7 +3320,8 @@ fn void Scene.update(
 	Matrix4f[] extra_view_projections = { },
 	bool[] casting = { },
 	float proj_y = 0.0f,
-	Vec3* camera_eye = null
+	Vec3* camera_eye = null,
+	int[] render_orders = { }
 )
 {
 	self.update_world_matrices();
@@ -3323,7 +3356,8 @@ fn void Scene.update(
 			use_proj_y,
 			camera_eye,
 			&view_projection,
-			extra_view_projections
+			extra_view_projections,
+			render_orders
 		);
 	};
 	// Promoted here rather than inside `build_draw_list`, because this call is what
@@ -3712,22 +3746,31 @@ fn void Scene.cull_subtree(
 
 			bool drop_self = false;
 			bool visible = cam_state != OUTSIDE;
+			bool frustum_intersect = false;
+			bool vol_intersect = false;
 			bool node_vol_rejected = vol_rejected;
 			if (!node_vol_rejected && ctx.check_volumes && node.cull_volume != 0)
 			{
 				ResolvedCullVolume* vol = &ctx.resolved[node.cull_volume - 1];
-				if (vol.shape != NONE && !cull_volume_contains(vol, box))
+				if (vol.shape != NONE)
 				{
-					self.volume_culled++;
-					if (vol.cull_shadows)
+					if (!cull_volume_contains(vol, box))
 					{
-						self.culled++;
-						drop_self = true;
+						self.volume_culled++;
+						if (vol.cull_shadows)
+						{
+							self.culled++;
+							drop_self = true;
+						}
+						else
+						{
+							node_vol_rejected = true;
+							visible = false;
+						}
 					}
-					else
+					else if (!cull_volume_fully_contains(vol, box))
 					{
-						node_vol_rejected = true;
-						visible = false;
+						vol_intersect = true;
 					}
 				}
 			}
@@ -3740,14 +3783,29 @@ fn void Scene.cull_subtree(
 			{
 				if (visible && cam_state == INTERSECT && ctx.frustum != null)
 				{
-					visible = ctx.frustum.contains(box);
-					if (!visible)
+					FrustumHit hit = ctx.frustum.classify(box);
+					if (hit == OUTSIDE)
 					{
+						visible = false;
 						foreach (&extra : ctx.extra_frustums)
 						{
-							if (extra.contains(box))
+							FrustumHit eh = extra.classify(box);
+							if (eh != OUTSIDE)
 							{
 								visible = true;
+								hit = eh;
+								break;
+							}
+						}
+					}
+					if (visible && hit == INTERSECT)
+					{
+						frustum_intersect = true;
+						foreach (&extra : ctx.extra_frustums)
+						{
+							if (extra.classify(box) == INSIDE)
+							{
+								frustum_intersect = false;
 								break;
 							}
 						}
@@ -3769,6 +3827,7 @@ fn void Scene.cull_subtree(
 					}
 				}
 
+				bool may_be_occluded = false;
 				if (parent_occluded)
 				{
 					self.occluded++;
@@ -3779,6 +3838,10 @@ fn void Scene.cull_subtree(
 					{
 						visible = false;
 						self.occluded++;
+					}
+					else
+					{
+						may_be_occluded = ctx.occlusion.may_box_be_occluded(box);
 					}
 				}
 
@@ -3849,6 +3912,8 @@ fn void Scene.cull_subtree(
 							.preskinned = node.preskinned && node.skin >= 0 && draw_gpu.has_skin,
 							.is_static = node.static_caster,
 							.soft = soft != null,
+							.cull_intersect = frustum_intersect || vol_intersect,
+							.may_be_occluded = may_be_occluded,
 						}
 					);
 				}
@@ -3890,7 +3955,8 @@ fn void Scene.build_draw_list(
 	float proj_y = 0.0f,
 	Vec3* camera_eye = null,
 	Matrix4f* view_projection = null,
-	Matrix4f[] extra_view_projections = { }
+	Matrix4f[] extra_view_projections = { },
+	int[] render_orders = { }
 )
 {
 	self.draws.clear();
@@ -4146,6 +4212,7 @@ fn void Scene.build_draw_list(
 			open_soft = draw.soft;
 			// Read off the draw (which may have selected an LOD mesh) rather than unpacked
 			// from the key, which only carries the slot index.
+			int mat_render_order = draw.material < render_orders.len ? render_orders[draw.material] : 0;
 			self.buckets.push(
 				{
 					.asset = draw.asset,
@@ -4157,8 +4224,11 @@ fn void Scene.build_draw_list(
 					.visible = 0,
 					.static_first = 0,
 					.static_count = 0,
+					.min_depth = 1e30f,
+					.render_order = mat_render_order,
 					.preskinned = draw.preskinned,
 					.node = draw.soft ? (NodeId) { draw.slot, node.generation } : NO_NODE,
+					.is_transparent = draw.order == TRANSPARENT_ORDER,
 				}
 			);
 		}
@@ -4211,19 +4281,79 @@ fn void Scene.build_draw_list(
 			if (bucket.visible == 0)
 			{
 				bucket.cull_volume = node.cull_volume;
-				bucket.flipped_winding = linear_determinant(node.world) < 0.0f;
+				bucket.min_depth = draw.depth;
 			}
-			else if (bucket.cull_volume != node.cull_volume)
+			else
 			{
-				// Mixed volumes in one bucket: keep GPU volume test conservative (disabled).
-				bucket.cull_volume = 0;
+				if (bucket.cull_volume != node.cull_volume)
+				{
+					// Mixed volumes in one bucket: keep GPU volume test conservative (disabled).
+					bucket.cull_volume = 0;
+				}
+				if (draw.depth < bucket.min_depth) bucket.min_depth = draw.depth;
 			}
+			if (linear_determinant(node.world) < 0.0f) bucket.flipped_winding = true;
+			if (draw.cull_intersect) bucket.cull_intersect = true;
+			if (draw.may_be_occluded) bucket.may_be_occluded = true;
 			if (node.occluder_kind != NONE) bucket.has_occluder = true;
 			bucket.visible++;
 		}
 		if (draw.visible && !draw.is_static) bucket.static_first++;
 		if (draw.is_static) bucket.static_count++;
 	}
+
+	// Reorder the opaque non-line bucket prefix by explicit render_order and coarse front-to-back depth.
+	// Runs after coalescing so instanced buckets are never split and transparent/line buckets stay last.
+	if (!counts_only && self.buckets.len() > 1)
+	{
+		sz opaque_end = 0;
+		while (opaque_end < self.buckets.len())
+		{
+			Bucket* b = &self.buckets[opaque_end];
+			if (b.is_transparent || b.material == LINE_MATERIAL) break;
+			opaque_end++;
+		}
+		if (opaque_end > 1)
+		{
+			if (self.opaque_front_to_back && near != null)
+			{
+				mergesort(self.buckets.entries[:opaque_end], &cmp_opaque_bucket_depth);
+			}
+			else if (render_orders.len > 0)
+			{
+				mergesort(self.buckets.entries[:opaque_end], &cmp_opaque_bucket_order);
+			}
+		}
+	}
+}
+
+// Coarse half-octave logarithmic depth band for front-to-back opaque bucket sorting.
+// Keeps buckets at similar distance grouped by material while presenting near occluders first for LRZ/early-Z.
+fn uint opaque_depth_band(float depth) @local @inline
+{
+	if (!math::is_finite(depth) || depth >= 1e29f) return uint::max;
+	float clamped = depth < 0.125f ? 0.125f : depth;
+	return bitcast(clamped, uint) >> 22;
+}
+
+fn int cmp_opaque_bucket_depth(Bucket a, Bucket b) @local
+{
+	if (a.render_order < b.render_order) return -1;
+	if (a.render_order > b.render_order) return 1;
+	uint band_a = opaque_depth_band(a.min_depth);
+	uint band_b = opaque_depth_band(b.min_depth);
+	if (band_a < band_b) return -1;
+	if (band_a > band_b) return 1;
+	if (a.material < b.material) return -1;
+	if (a.material > b.material) return 1;
+	return 0;
+}
+
+fn int cmp_opaque_bucket_order(Bucket a, Bucket b) @local
+{
+	if (a.render_order < b.render_order) return -1;
+	if (a.render_order > b.render_order) return 1;
+	return 0;
 }
 
 fn ulong bucket_key(uint asset, uint mesh) @inline => ((ulong)asset << 32) | (ulong)mesh;

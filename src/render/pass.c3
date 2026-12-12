@@ -380,6 +380,8 @@ struct MeshPass
 	// and read by `record`. Parallel to `Scene.buckets`; `NOT_PRESKINNED` for every
 	// bucket the dispatch did not cover, which is most of them.
 	List{uint} posed_offsets;
+	// Total instances compute-skinned (explicit or AUTO) on the last prepared frame.
+	uint preskinned_instances;
 
 	// ---- Soft bodies, which are opt-in per object ----------------------------
 	// 
@@ -1327,11 +1329,13 @@ fn void? MeshPass.prepare(&self, Gpu* gpu, vk::CommandBuffer cmd, Target* target
 		// it is culling. See `Material.bounds`.
 		float[] margins    = alloc::new_array(tmem, float, self.materials.len());
 		bool[] casting     = alloc::new_array(tmem, bool, self.materials.len());
+		int[] render_orders = alloc::new_array(tmem, int, self.materials.len());
 		foreach (i, &material : self.materials)
 		{
 			transparent[i] = material.alive && material.blend != BlendMode.NONE;
 			margins[i] = material.alive ? material.bounds : 0;
 			casting[i] = !material.alive || self.casts_shadow(material);
+			render_orders[i] = material.alive ? material.render_order : 0;
 		}
 		// The fit above wrote `light_view_projection`, so the box the pass will
 		// rasterise into and the box the cull is against are the same box by
@@ -1350,7 +1354,8 @@ fn void? MeshPass.prepare(&self, Gpu* gpu, vk::CommandBuffer cmd, Target* target
 			self.point_shadows.live,
 			extra_projections,
 			casting,
-			camera_eye: &eye
+			camera_eye: &eye,
+			render_orders: render_orders
 		);
 	};
 	if (self.scene.buckets.len() == 0)
@@ -2077,7 +2082,7 @@ fn void MeshPass.record_view(&self, vk::CommandBuffer cmd, vk::Rect2D rect,
 			uint cslot = self.prepared_slot;
 			state.index_raw(cmd, self.gpu_cull.index_buffers[cslot].buffer, INDEX_TYPE_UINT32);
 			vk::cmdDrawIndexedIndirect(cmd, self.gpu_cull.indirect_buffers[cslot].buffer,
-				(ulong)bc.indirect_index * vk::DrawIndexedIndirectCommand::size, 1,
+				(ulong)bc.indirect_index * vk::DrawIndexedIndirectCommand::size, bc.indirect_count,
 				(uint)vk::DrawIndexedIndirectCommand::size);
 		}
 		else if (bc.kind == INSTANCES)
@@ -2085,7 +2090,7 @@ fn void MeshPass.record_view(&self, vk::CommandBuffer cmd, vk::Rect2D rect,
 			uint cslot = self.prepared_slot;
 			state.index(cmd, mesh);
 			vk::cmdDrawIndexedIndirect(cmd, self.gpu_cull.indirect_buffers[cslot].buffer,
-				(ulong)bc.indirect_index * vk::DrawIndexedIndirectCommand::size, 1,
+				(ulong)bc.indirect_index * vk::DrawIndexedIndirectCommand::size, bc.indirect_count,
 				(uint)vk::DrawIndexedIndirectCommand::size);
 		}
 		else
@@ -2300,7 +2305,7 @@ fn uint MeshPass.record_prepass_draws(&self, vk::CommandBuffer cmd, Matrix4f vie
 				state.index(cmd, mesh);
 			}
 			vk::cmdDrawIndexedIndirect(cmd, self.gpu_cull.indirect_buffers[cslot].buffer,
-				(ulong)bc.indirect_index * vk::DrawIndexedIndirectCommand::size, 1,
+				(ulong)bc.indirect_index * vk::DrawIndexedIndirectCommand::size, bc.indirect_count,
 				(uint)vk::DrawIndexedIndirectCommand::size);
 			recorded++;
 		}
@@ -3727,6 +3732,7 @@ const sz AUTO_SKIN_BUDGET_VERTS = AUTO_SKIN_BUDGET_BYTES / SkinnedVertex::size;
 fn void? MeshPass.skin(&self, Gpu* gpu, vk::CommandBuffer cmd, uint slot)
 {
 	self.posed_offsets.clear();
+	self.preskinned_instances = 0;
 
 	bool auto_compute = self.compute_skin == ALWAYS
 		|| (self.compute_skin == AUTO
@@ -3762,14 +3768,17 @@ fn void? MeshPass.skin(&self, Gpu* gpu, vk::CommandBuffer cmd, uint slot)
 		GpuMesh* mesh = self.assets.mesh(bucket.asset, bucket.mesh);
 		AssetId pose_id = bucket.pose_asset.is_set() ? bucket.pose_asset : bucket.asset;
 		Asset* owner = self.assets.slot(pose_id);
-		if (mesh == null || !mesh.has_skin || mesh.vertex_count == 0
-			|| bucket.count == 0 || bucket.count > 65535
+		Material* mat = self.material(bucket.material);
+		bool casts = mat == null || self.casts_shadow(mat);
+		uint skin_count = casts ? bucket.count : bucket.visible;
+		if (skin_count == 0 || skin_count > 65535
+			|| mesh == null || !mesh.has_skin || mesh.vertex_count == 0
 			|| owner == null || owner.poses.buffer == null)
 		{
 			self.posed_offsets.push(NOT_PRESKINNED);
 			continue;
 		}
-		sz verts = (sz)mesh.vertex_count * (sz)bucket.count;
+		sz verts = (sz)mesh.vertex_count * (sz)skin_count;
 		if (!explicit_skin)
 		{
 			// Preserve vertex tangents on normal-mapped meshes unless explicitly preskinned,
@@ -3782,6 +3791,7 @@ fn void? MeshPass.skin(&self, Gpu* gpu, vk::CommandBuffer cmd, uint slot)
 		}
 		self.posed_offsets.push((uint)needed);
 		needed += verts;
+		self.preskinned_instances += skin_count;
 	}
 	if (needed == 0) return;
 
@@ -3808,6 +3818,8 @@ fn void? MeshPass.skin(&self, Gpu* gpu, vk::CommandBuffer cmd, uint slot)
 		Asset* owner = self.assets.slot(pose_id);
 		if (owner == null || owner.poses.buffer == null) continue;
 
+		Material* mat = self.material(bucket.material);
+		uint skin_count = (mat == null || self.casts_shadow(mat)) ? bucket.count : bucket.visible;
 		SkinPush push = {
 			.positions = (Vec3*)mesh.positions.address,
 			.normals = (Vec3*)(mesh.has_normals ? mesh.normals.address : 0),
@@ -3825,7 +3837,7 @@ fn void? MeshPass.skin(&self, Gpu* gpu, vk::CommandBuffer cmd, uint slot)
 			.morph = (MorphDelta*)((mesh.morph_targets > 0 && self.morph_address != 0) ? mesh.morph.address : 0),
 			.morph_weights = (float*)self.morph_address,
 			.vertex_count = mesh.vertex_count,
-			.instance_count = bucket.count,
+			.instance_count = skin_count,
 			.flags = mesh.has_normals ? FLAG_HAS_NORMALS : 0,
 			.morph_targets = (mesh.morph_targets > 0 && self.morph_address != 0) ? mesh.morph_targets : 0,
 		};
@@ -3840,7 +3852,7 @@ fn void? MeshPass.skin(&self, Gpu* gpu, vk::CommandBuffer cmd, uint slot)
 		);
 
 		uint groups_x = (mesh.vertex_count + SKIN_WORKGROUP - 1) / SKIN_WORKGROUP;
-		vk::cmdDispatch(cmd, groups_x, bucket.count, 1);
+		vk::cmdDispatch(cmd, groups_x, skin_count, 1);
 	}
 
 	// Everything written above, against everything that reads it below.
@@ -3882,6 +3894,10 @@ fn SceneStats MeshPass.stats(&self, Scene* scene = null)
 	// frame's number, like `culled_last_frame` beside it, and for the same reason:
 	// `stats()` is a query and does not record a pass to count.
 	stats.shadow_draws = self.shadows.draws + self.point_shadows.draws;
+	if (scene == self.scene && self.preskinned_instances > stats.preskinned_instances)
+	{
+		stats.preskinned_instances = self.preskinned_instances;
+	}
 	stats.prepass_draws = self.prepass.draws;
 	stats.shadow_static_draws = self.shadows.static_draws + self.point_shadows.static_draws;
 	foreach (tile : self.shadow_manager.tiles) if (tile.size > 0) stats.shadow_views++;
@@ -4344,6 +4360,32 @@ fn bool MeshPass.material_replace_base_color(&self, uint index)
 {
 	Material* material = self.material(index);
 	return material != null ? material.replace_base_color : false;
+}
+
+<*
+ Sets the explicit opaque pass draw-order band (`RENDER_ORDER_MIN..RENDER_ORDER_MAX`, default 0).
+ Lower values draw earlier within the opaque pass; transparent materials stay in the transparent pass.
+
+ @param index : "Material index"
+ @param order : "Opaque draw-order band, clamped to RENDER_ORDER_MIN..RENDER_ORDER_MAX"
+ @return? MATERIAL_UNKNOWN : "No such material, or a built-in one every node shares"
+*>
+fn void? MeshPass.set_material_render_order(&self, uint index, int order)
+{
+	Material* material = self.editable(index)!;
+	material.render_order = math::clamp(order, RENDER_ORDER_MIN, RENDER_ORDER_MAX);
+}
+
+<*
+ Returns `material`'s opaque draw-order band (0 for default or unknown materials).
+
+ @param index : "Material index"
+ @return "Material render order in RENDER_ORDER_MIN..RENDER_ORDER_MAX"
+*>
+fn int MeshPass.material_render_order(&self, uint index)
+{
+	Material* material = self.material(index);
+	return material != null ? material.render_order : 0;
 }
 
 <*

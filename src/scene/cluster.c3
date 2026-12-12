@@ -56,31 +56,147 @@ fn uint morton3d_10(uint x, uint y, uint z) @local @inline
 }
 
 <*
- Computes a tight local bounding sphere `{ cx, cy, cz, r }` around `positions`.
+ Computes a tight conservative local bounding sphere `{ cx, cy, cz, r }` around `positions`
+ using Ritter's algorithm seeded from 7 extreme axis/diagonal pairs, taking the tightest
+ enclosing sphere among the Ritter, AABB-center, and centroid candidates.
+
+ @param positions : "Mesh-local vertex positions"
+ @return "Conservative bounding sphere `{ cx, cy, cz, r }` enclosing all positions"
 *>
 fn float[4] compute_bounding_sphere(Vec3[] positions)
 {
 	if (positions.len == 0) return { 0, 0, 0, 0 };
-	Vec3 lo = positions[0];
-	Vec3 hi = positions[0];
+	if (positions.len == 1) return { positions[0].x, positions[0].y, positions[0].z, 0.0f };
+
+	// 7 direction pairs (3 principal axes + 4 cube diagonals) for a tight initial Ritter diameter.
+	Vec3[7] min_pt;
+	Vec3[7] max_pt;
+	float[7] min_d;
+	float[7] max_d;
+	Vec3 p0 = positions[0];
+	float[7] d0 = {
+		p0.x,
+		p0.y,
+		p0.z,
+		p0.x + p0.y + p0.z,
+		p0.x + p0.y - p0.z,
+		p0.x - p0.y + p0.z,
+		p0.x - p0.y - p0.z,
+	};
+	for (uint k = 0; k < 7; k++)
+	{
+		min_pt[k] = p0;
+		max_pt[k] = p0;
+		min_d[k] = d0[k];
+		max_d[k] = d0[k];
+	}
+	Vec3 sum = p0;
+
 	foreach (p : positions[1..])
 	{
-		if (p.x < lo.x) lo.x = p.x;
-		if (p.y < lo.y) lo.y = p.y;
-		if (p.z < lo.z) lo.z = p.z;
-		if (p.x > hi.x) hi.x = p.x;
-		if (p.y > hi.y) hi.y = p.y;
-		if (p.z > hi.z) hi.z = p.z;
+		sum = sum + p;
+		float[7] dk = {
+			p.x,
+			p.y,
+			p.z,
+			p.x + p.y + p.z,
+			p.x + p.y - p.z,
+			p.x - p.y + p.z,
+			p.x - p.y - p.z,
+		};
+		for (uint k = 0; k < 7; k++)
+		{
+			if (dk[k] < min_d[k])
+			{
+				min_d[k] = dk[k];
+				min_pt[k] = p;
+			}
+			if (dk[k] > max_d[k])
+			{
+				max_d[k] = dk[k];
+				max_pt[k] = p;
+			}
+		}
 	}
-	Vec3 center = (lo + hi) * 0.5f;
-	float r_sq = 0.0f;
+
+	Vec3 pair_a = min_pt[0];
+	Vec3 pair_b = max_pt[0];
+	float best_span_sq = -1.0f;
+	for (uint k = 0; k < 7; k++)
+	{
+		Vec3 diff = max_pt[k] - min_pt[k];
+		float span_sq = diff.dot(diff);
+		if (span_sq > best_span_sq)
+		{
+			best_span_sq = span_sq;
+			pair_a = min_pt[k];
+			pair_b = max_pt[k];
+		}
+	}
+
+	Vec3 center = (pair_a + pair_b) * 0.5f;
+	float radius = math::sqrt(math::max(0.0f, best_span_sq)) * 0.5f;
+	float r_sq = radius * radius;
+
+	// Ritter growth pass: shift center and grow radius minimally to enclose every vertex.
 	foreach (p : positions)
 	{
 		Vec3 d = p - center;
 		float d_sq = d.dot(d);
-		if (d_sq > r_sq) r_sq = d_sq;
+		if (d_sq > r_sq)
+		{
+			float dist = math::sqrt(d_sq);
+			float new_r = (radius + dist) * 0.5f;
+			float shift = (new_r - radius) / dist;
+			center = center + d * shift;
+			radius = new_r;
+			r_sq = radius * radius;
+		}
 	}
-	return { center.x, center.y, center.z, math::sqrt(r_sq) };
+
+	// Verify exact max distance across Ritter, AABB-center, and centroid so the sphere
+	// is strictly conservative and never looser than the AABB sphere.
+	Vec3 aabb_center = {
+		(min_d[0] + max_d[0]) * 0.5f,
+		(min_d[1] + max_d[1]) * 0.5f,
+		(min_d[2] + max_d[2]) * 0.5f,
+	};
+	Vec3 mean_center = sum * (1.0f / (float)positions.len);
+
+	float ritter_max_sq = 0.0f;
+	float aabb_max_sq = 0.0f;
+	float mean_max_sq = 0.0f;
+	foreach (p : positions)
+	{
+		Vec3 dr = p - center;
+		float dr_sq = dr.dot(dr);
+		if (dr_sq > ritter_max_sq) ritter_max_sq = dr_sq;
+
+		Vec3 da = p - aabb_center;
+		float da_sq = da.dot(da);
+		if (da_sq > aabb_max_sq) aabb_max_sq = da_sq;
+
+		Vec3 dm = p - mean_center;
+		float dm_sq = dm.dot(dm);
+		if (dm_sq > mean_max_sq) mean_max_sq = dm_sq;
+	}
+
+	Vec3 best_c = center;
+	float best_r_sq = ritter_max_sq;
+	if (aabb_max_sq < best_r_sq)
+	{
+		best_c = aabb_center;
+		best_r_sq = aabb_max_sq;
+	}
+	if (mean_max_sq < best_r_sq)
+	{
+		best_c = mean_center;
+		best_r_sq = mean_max_sq;
+	}
+
+	float final_r = math::sqrt(best_r_sq);
+	if (final_r > 0.0f) final_r += final_r * 1e-6f;
+	return { best_c.x, best_c.y, best_c.z, final_r };
 }
 
 <*
@@ -164,8 +280,8 @@ fn uint build_mesh_clusters(Vec3[] positions, uint[] indices, MeshCluster[]* out
 			sz tri_start = (sz)c * MESH_CLUSTER_TRIS;
 			sz tri_end = math::min(tri_start + MESH_CLUSTER_TRIS, tri_count);
 
-			Vec3 cmin = { 1e30f, 1e30f, 1e30f };
-			Vec3 cmax = { -1e30f, -1e30f, -1e30f };
+			Vec3[MESH_CLUSTER_TRIS * 3] cluster_verts;
+			sz vert_count = 0;
 			Vec3 norm_sum = { 0, 0, 0 };
 			uint valid_norms = 0;
 
@@ -178,16 +294,9 @@ fn uint build_mesh_clusters(Vec3[] positions, uint[] indices, MeshCluster[]* out
 				Vec3 p0 = positions[i0];
 				Vec3 p1 = positions[i1];
 				Vec3 p2 = positions[i2];
-				Vec3[3] verts = { p0, p1, p2 };
-				foreach (p : verts)
-				{
-					if (p.x < cmin.x) cmin.x = p.x;
-					if (p.y < cmin.y) cmin.y = p.y;
-					if (p.z < cmin.z) cmin.z = p.z;
-					if (p.x > cmax.x) cmax.x = p.x;
-					if (p.y > cmax.y) cmax.y = p.y;
-					if (p.z > cmax.z) cmax.z = p.z;
-				}
+				cluster_verts[vert_count++] = p0;
+				cluster_verts[vert_count++] = p1;
+				cluster_verts[vert_count++] = p2;
 				Vec3 n = (p1 - p0).cross(p2 - p0);
 				float nlen = n.length();
 				if (nlen > 1e-7f)
@@ -197,19 +306,7 @@ fn uint build_mesh_clusters(Vec3[] positions, uint[] indices, MeshCluster[]* out
 				}
 			}
 
-			Vec3 center = (cmin + cmax) * 0.5f;
-			float r_sq = 0.0f;
-			for (sz t = tri_start; t < tri_end; t++)
-			{
-				for (sz k = 0; k < 3; k++)
-				{
-					uint vi = indices[t * 3 + k];
-					if (vi >= positions.len) continue;
-					Vec3 d = positions[vi] - center;
-					float d_sq = d.dot(d);
-					if (d_sq > r_sq) r_sq = d_sq;
-				}
-			}
+			float[4] sphere = compute_bounding_sphere(cluster_verts[:vert_count]);
 
 			float[4] cone = { 0.0f, 1.0f, 0.0f, 1.0f };
 			float axis_len = norm_sum.length();
@@ -239,7 +336,7 @@ fn uint build_mesh_clusters(Vec3[] positions, uint[] indices, MeshCluster[]* out
 			}
 
 			clusters[c] = {
-				.sphere = { center.x, center.y, center.z, math::sqrt(r_sq) },
+				.sphere = sphere,
 				.cone = cone,
 				.first_index = (uint)(tri_start * 3),
 				.index_count = (uint)((tri_end - tri_start) * 3),

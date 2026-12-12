@@ -676,6 +676,17 @@ export class Scene extends Object3D {
 		H.gpuCullingSet(this._sid, !!v);
 	}
 
+	// Toggle coarse front-to-back sorting of opaque buckets (default true).
+	get opaqueFrontToBack() {
+		this._check();
+		return !!H.opaqueFrontToBackGet(this._sid);
+	}
+
+	set opaqueFrontToBack(v) {
+		this._check();
+		H.opaqueFrontToBackSet(this._sid, !!v);
+	}
+
 	// Register up to 4 fallback LOD tiers for a base Mesh, Geometry, or MeshRef:
 	// `scene.setLods(baseMesh, [{ mesh: lod1, minSize: 0.15 }, { mesh: null, minSize: 0.02 }])`.
 	// `mesh: null` small-feature-culls instances smaller than `minSize`.

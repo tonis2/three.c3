@@ -166,6 +166,8 @@ fn void? JsRuntime.bind_scene_verbs(&self, js::Value host)
 	self.js.@bind(host, "occlusionCullingSet", &js_occlusion_culling_set, self)!;
 	self.js.@bind(host, "gpuCullingGet", &js_gpu_culling_get, self)!;
 	self.js.@bind(host, "gpuCullingSet", &js_gpu_culling_set, self)!;
+	self.js.@bind(host, "opaqueFrontToBackGet", &js_opaque_front_to_back_get, self)!;
+	self.js.@bind(host, "opaqueFrontToBackSet", &js_opaque_front_to_back_set, self)!;
 	self.js.@bind(host, "setMeshLods", &js_set_mesh_lods, self)!;
 	self.js.@bind(host, "clearMeshLods", &js_clear_mesh_lods, self)!;
 
@@ -1172,6 +1174,28 @@ fn void? js_gpu_culling_set(JsRuntime* self, uint id, bool on)
 {
 	Scene* scene = scene_named(self, id)!;
 	scene.gpu_culling = on;
+}
+
+<*
+ `opaqueFrontToBackGet(sceneId)` — whether coarse front-to-back opaque bucket sorting is enabled.
+
+ @return? js::THREW
+*>
+fn bool? js_opaque_front_to_back_get(JsRuntime* self, uint id)
+{
+	Scene* scene = scene_named(self, id)!;
+	return scene.opaque_front_to_back;
+}
+
+<*
+ `opaqueFrontToBackSet(sceneId, on)` — toggles coarse front-to-back opaque bucket sorting.
+
+ @return? js::THREW
+*>
+fn void? js_opaque_front_to_back_set(JsRuntime* self, uint id, bool on)
+{
+	Scene* scene = scene_named(self, id)!;
+	scene.opaque_front_to_back = on;
 }
 
 <*
