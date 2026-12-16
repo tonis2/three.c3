@@ -3146,6 +3146,7 @@ fn void Assets.ensure_uploaded(&self, AssetId asset, uint mesh)
 	fresh.refs = filed.meshes[mesh].refs;
 	fresh.gltf_mesh = gltf_mesh;
 	fresh.gltf_primitive = gltf_primitive;
+	fresh.gltf_material = filed.meshes[mesh].gltf_material;
 	fresh.uploaded = true;
 
 	filed.meshes[mesh] = fresh;
