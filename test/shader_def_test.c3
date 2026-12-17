@@ -496,8 +496,9 @@ fn void the_ported_mesh_is_lit() @test
 		"the material half defines the function the geometry half declared");
 	test::@check(source.contains("bool front_facing @builtin(front_facing);"),
 		"and the fragment entry takes the rasteriser's flag as its own parameter");
-	test::@check(source.contains("if (MATERIAL_BUILT_IN) { s.albedo = draw.base_color.rgb * input.color.rgb; }")
-		&& source.contains("else { s.albedo = draw.base_color.rgb * srgb_to_linear(input.color.rgb); }"),
+	test::@check(source.contains("float4 base_color = draw.base_color;")
+		&& source.contains("if (MATERIAL_BUILT_IN) { s.albedo = base_color.rgb * input.color.rgb; }")
+		&& source.contains("else { s.albedo = base_color.rgb * srgb_to_linear(input.color.rgb); }"),
 		"the record's base colour and the copy's colour reach the surface");
 	test::@check(source.contains("const bool SURFACE_SPECULAR         @spec(113) = true;")
 		&& source.contains("const bool SURFACE_DEBUG_VIEW       @spec(114) = true;"),
@@ -512,13 +513,14 @@ fn void the_ported_mesh_is_lit() @test
 		"and the built-in path folds COLOR_0 into the albedo, leaving a mask alone");
 	test::@check(source.contains("s.vertex_mask = (draw.flags & FLAG_HAS_COLORS) != 0"),
 		"a body reads the same attribute as a weight through `Surface.vertex_mask`");
-	test::@check(source.contains("s.uv = input.uv * draw.uv_transform.xy + draw.uv_transform.zw;"),
+	test::@check(source.contains("float2 uv = input.uv * draw.uv_transform.xy + draw.uv_transform.zw;")
+		&& source.contains("s.uv = uv;"),
 		"and the tiling is applied where a body's own sampling lands on the same texel");
 	test::@check(source.contains("Sampler2D three_textures[] @set(1) @binding(0);"),
 		"the device-wide texture array is the module's one resource");
 	test::@check(source.contains("Map base_color_map = map_at(SLOT_BASE_COLOR);"),
 		"the base colour map is reached by its row through `Map`");
-	test::@check(source.contains("float cut = base.a * draw.base_color.a;")
+	test::@check(source.contains("float cut = base.a * base_color.a;")
 		&& source.contains("else if (SURFACE_ALPHA_TEST && cut < draw.surface.w)")
 		&& source.contains("coverage = saturate((cut - draw.surface.w) / max(fwidth(cut), 0.0001) + 0.5);"),
 		"and the alpha test is before the body, on the map's alpha times the material's, behind the constant that compiles it out, as coverage under MSAA");
@@ -576,7 +578,7 @@ fn void the_ported_mesh_is_lit() @test
 		"the unfiltered shadow map the shadowMap view draws is declared at its reserved binding");
 	test::@check(source.contains("if (debug_view(s.position, s.normal, view)) return float4(view, 1.0);"),
 		"and a debug view answers instead of the body, before the body runs");
-	test::@check(source.contains("float alpha = draw.base_color.a * input.color.a;")
+	test::@check(source.contains("float alpha = base_color.a * input.color.a;")
 		&& source.contains("alpha *= input.vertex_color.a;")
 		&& source.contains("float3 color = scene_tone(shade(s), push.frame[0].camera.w);")
 		&& source.contains("return float4(color, (draw.flags & FLAG_BLENDED) != 0 ? alpha : coverage);"),
@@ -1218,7 +1220,8 @@ fn void the_ported_shadow_modules_are_generated() @test
 		"and a uv on the vertex output");
 	test::@check(cutout_source.contains("Sampler2D three_textures[] @set(1) @binding(0);"),
 		"the device-wide texture array is what it samples");
-	test::@check(cutout_source.contains(".a * draw.base_color.a < draw.surface.w) discard;"),
+	test::@check(cutout_source.contains("float alpha_factor = draw.base_color.a;")
+		&& cutout_source.contains(".a * alpha_factor < draw.surface.w) discard;"),
 		"the threshold the draw record already carried decides the discard");
 
 	check_compiles(cutout_source, "the generated shadow cut-out module");
