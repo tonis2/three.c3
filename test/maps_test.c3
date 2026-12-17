@@ -844,6 +844,66 @@ fn void a_relief_scales_with_its_copy() @test
 }
 
 <*
+ When the view march fades out (head-on or far away), `parallaxShadow` must not
+ start from the 0.5 mid-plane and self-shadow raised surfaces under themselves,
+ while real height steps still cast self-shadows under a raking sun.
+*>
+fn void parallax_self_shadow_uses_real_height_when_view_fades() @test
+{
+	@with_js(; three::JsRuntime* run, three::Renderer* renderer)
+	{
+		three::RunResult built = run.run(
+			`const scene = new three.Scene();
+			three.light.set([2, 0, 1], 0);
+			const flat_high = new Uint8Array(16 * 16 * 4);
+			const checker = new Uint8Array(16 * 16 * 4);
+			for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+				const i = (y * 16 + x) * 4;
+				flat_high[i] = 230; flat_high[i + 1] = 230; flat_high[i + 2] = 230; flat_high[i + 3] = 255;
+				const v = ((x >> 2) + (y >> 2)) & 1 ? 230 : 20;
+				checker[i] = v; checker[i + 1] = v; checker[i + 2] = v; checker[i + 3] = 255;
+			}
+			globalThis.FLAT_HIGH = new three.DataTexture(flat_high, 16, 16, { colorSpace: three.LinearSRGBColorSpace });
+			globalThis.CHECKER = new three.DataTexture(checker, 16, 16, { colorSpace: three.LinearSRGBColorSpace });
+			globalThis.MAT = new three.MeshLambertMaterial({
+				color: 0xffffff,
+				heightMap: globalThis.FLAT_HIGH,
+				heightScale: 0.2,
+				parallaxShadow: 0,
+			});
+			scene.add(new three.Mesh(new three.PlaneGeometry(2, 2), globalThis.MAT));
+			three.camera.frameAll();
+			return 'built';`
+		);
+		defer built.free();
+		test::@check(built.ok, "the scene was built: %s", built.error);
+
+		image::Image unshadowed = renderer.capture()!!;
+		defer unshadowed.free();
+
+		three::RunResult enabled = run.run(`globalThis.MAT.parallaxShadow = 1; return 'on';`);
+		defer enabled.free();
+		test::@check(enabled.ok, "parallaxShadow turned on: %s", enabled.error);
+
+		image::Image flat_shadowed = renderer.capture()!!;
+		defer flat_shadowed.free();
+
+		usz false_shadow = frame_difference(&unshadowed, &flat_shadowed);
+		test::@check(false_shadow == 0, "uniform raised relief darkened %d pixels when head-on", false_shadow);
+
+		three::RunResult stepped = run.run(`globalThis.MAT.heightMap = globalThis.CHECKER; return 'checker';`);
+		defer stepped.free();
+		test::@check(stepped.ok, "checker height map assigned: %s", stepped.error);
+
+		image::Image checker_shadowed = renderer.capture()!!;
+		defer checker_shadowed.free();
+
+		usz real_shadow = frame_difference(&unshadowed, &checker_shadowed);
+		test::@check(real_shadow > (usz)(W * H / 50), "stepped relief self-shadowed only %d pixels", real_shadow);
+	};
+}
+
+<*
  A cut-out with a height map is kept out of the depth prepass: the colour pass
  would cut at the marched uv and the prepass at the flat one, and every pixel
  they disagree on is a hole.

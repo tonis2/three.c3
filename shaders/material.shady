@@ -782,13 +782,15 @@ fn float2 parallax_occlusion_uv(
 	out float hit,
 	out float3 du,
 	out float3 dv,
-	out bool has_basis)
+	out float pixel,
+	out bool has_basis,
+	out bool has_hit)
 {
 	hit = 0.5;
+	has_hit = false;
 	depth *= s.scale;
 	float3 n;
 	float3 view;
-	float pixel;
 	has_basis = parallax_basis_derivs(s, dp_dx, dp_dy, duv_dx, duv_dy, depth, n, view, du, dv, pixel);
 	if (!has_basis) return uv;
 
@@ -809,7 +811,8 @@ fn float2 parallax_occlusion_uv(
 	if (disp_px <= 1.25)
 	{
 		float sampled = height.SampleGrad(uv, duv_dx, duv_dy).r;
-		hit = lerp(0.5, sampled, fade);
+		hit = sampled;
+		has_hit = true;
 		return uv + (sampled - 0.5) * fade * depth * ray;
 	}
 
@@ -853,7 +856,10 @@ fn float2 parallax_occlusion_uv(
 		}
 	}
 
-	hit = lerp(0.5, level, fade);
+	// Keep the real surface height for self-shadowing: lerping `hit` toward 0.5
+	// sinks proud relief below itself and self-shadows whole faces as fade drops.
+	hit = level;
+	has_hit = true;
 	return lerp(uv, found, fade);
 }
 
@@ -869,7 +875,9 @@ fn float2 parallax_occlusion_uv(
 {
 	float3 du;
 	float3 dv;
+	float pixel;
 	bool has_basis;
+	bool has_hit;
 	float3 dp_dx = float3(0.0);
 	float3 dp_dy = float3(0.0);
 	if (!MATERIAL_BAKE && !MATERIAL_LIGHTMAP_BAKE)
@@ -877,7 +885,7 @@ fn float2 parallax_occlusion_uv(
 		dp_dx = ddx(s.position);
 		dp_dy = ddy(s.position);
 	}
-	return parallax_occlusion_uv(s, height, uv, duv_dx, duv_dy, dp_dx, dp_dy, depth, max_steps, hit, du, dv, has_basis);
+	return parallax_occlusion_uv(s, height, uv, duv_dx, duv_dy, dp_dx, dp_dy, depth, max_steps, hit, du, dv, pixel, has_basis, has_hit);
 }
 
 fn float2 parallax_occlusion_uv(Surface s, Map height, float2 uv, float depth, uint max_steps)
@@ -895,30 +903,45 @@ fn float parallax_self_shadow_basis(
 	float3 n,
 	float3 du,
 	float3 dv,
+	float pixel,
 	Map height,
 	float2 uv,
 	float2 duv_dx,
 	float2 duv_dy,
 	float scaled_depth,
 	float hit,
+	bool has_hit,
 	float3 toward)
 {
-	float3 t = parallax_tangent(normalize(toward), n, du, dv);
-	if (t.z <= 0.0 || hit >= 1.0) return 1.0;
-	float2 ray = t.xy / max(t.z, 0.1);
+	float3 toward_n = normalize(toward);
+	float3 t = parallax_tangent(toward_n, n, du, dv);
+	if (t.z <= 0.0) return 1.0;
+
+	// Fade out once a full-depth relief shadow spans less than half a pixel.
+	float3 along = toward_n - n * t.z;
+	float rise = max(t.z, 0.1);
+	float shadow_px = scaled_depth * length(along) / (rise * pixel);
+	float fade = saturate(shadow_px - 0.5);
+	if (fade <= 0.0) return 1.0;
+
+	// If the view march faded out early, read the real height here instead of
+	// starting from 0.5 (which buries proud relief under itself).
+	float start = has_hit ? hit : height.SampleGrad(uv, duv_dx, duv_dy).r;
+	if (start >= 1.0) return 1.0;
+	float2 ray = t.xy / rise;
 
 	const float STEPS = 6.0;
-	float climb = (1.0 - hit) / STEPS;
+	float climb = (1.0 - start) / STEPS;
 	float under = 0.0;
 	for (float i = 1.0; i <= STEPS; i += 1.0)
 	{
-		float level = hit + i * climb;
-		float2 at = uv + (level - hit) * scaled_depth * ray;
+		float level = start + i * climb;
+		float2 at = uv + (level - start) * scaled_depth * ray;
 		float sampled = height.SampleGrad(at, duv_dx, duv_dy).r;
 		// Nearer occluders darken more than far ones at the same overlap.
 		under = max(under, (sampled - level) * (1.0 - (i - 1.0) / STEPS));
 	}
-	return 1.0 - saturate(under * 8.0);
+	return lerp(1.0, 1.0 - saturate(under * 8.0), fade);
 }
 
 fn float parallax_self_shadow(
@@ -938,7 +961,7 @@ fn float parallax_self_shadow(
 	float3 dv;
 	float pixel;
 	if (!parallax_basis(s, duv_dx, duv_dy, depth, n, view, du, dv, pixel)) return 1.0;
-	return parallax_self_shadow_basis(n, du, dv, height, uv, duv_dx, duv_dy, depth, hit, toward);
+	return parallax_self_shadow_basis(n, du, dv, pixel, height, uv, duv_dx, duv_dy, depth, hit, true, toward);
 }
 
 // The same shift, read in the mesh's own uv - `material.repeat` is all that
@@ -1102,13 +1125,15 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 	float3 pos_dy = float3(0.0);
 	float3 relief_du = float3(0.0);
 	float3 relief_dv = float3(0.0);
+	float relief_pixel = 1.0;
 	bool relief_has_basis = false;
+	bool relief_has_hit = false;
 	if (MATERIAL_BUILT_IN && SURFACE_RELIEF && relief)
 	{
 		pos_dx = ddx(s.position);
 		pos_dy = ddy(s.position);
 		Map height_map = map_at(SLOT_HEIGHT);
-		s.uv = parallax_occlusion_uv(s, height_map, flat_uv, uv_dx, uv_dy, pos_dx, pos_dy, draw.relief.x, (uint)draw.relief.y, relief_height, relief_du, relief_dv, relief_has_basis);
+		s.uv = parallax_occlusion_uv(s, height_map, flat_uv, uv_dx, uv_dy, pos_dx, pos_dy, draw.relief.x, (uint)draw.relief.y, relief_height, relief_du, relief_dv, relief_pixel, relief_has_basis, relief_has_hit);
 		s.mesh_uv += parallax_mesh_shift(s.uv - flat_uv);
 	}
 
@@ -1233,8 +1258,8 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 			float3 toward = light_toward(sun.direction, s.position, reach);
 			// The frame the march stepped through, not the normal map's tilt.
 			float lit = parallax_self_shadow_basis(
-				geometric, relief_du, relief_dv, map_at(SLOT_HEIGHT),
-				s.uv, uv_dx, uv_dy, draw.relief.x * s.scale, relief_height, toward
+				geometric, relief_du, relief_dv, relief_pixel, map_at(SLOT_HEIGHT),
+				s.uv, uv_dx, uv_dy, draw.relief.x * s.scale, relief_height, relief_has_hit, toward
 			);
 			s.shadow *= lerp(1.0, lit, saturate(draw.relief.z));
 		}
