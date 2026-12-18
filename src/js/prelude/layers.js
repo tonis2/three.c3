@@ -114,6 +114,7 @@ const CHANNELS = { r: 'r', g: 'g', b: 'b', a: 'a' };
 const LAYER_KEYS = new Set([
 	'name', 'map', 'normal', 'emissive', 'emissiveFactor', 'tint', 'opacity',
 	'blend', 'mask', 'maskSource', 'maskTexture', 'invert', 'uvScale', 'uvOffset',
+	'maskUvScale', 'maskUvOffset',
 	'enabled', 'animated', 'roughness', 'metalness', 'metallicRoughness',
 	'height', 'bump', 'uvWindow',
 ]);
@@ -258,18 +259,18 @@ function surfaces(layer) {
 // 1 the base height is ray-marched (`parallax_occlusion_uv`) rather than
 // stepped once, so relief hides relief. A layer's height stays one step.
 function readBump(raw, what, marches) {
-	if (raw === null || raw === undefined) return { strength: 1, distance: 1, steps: 1 };
-	const keys = marches ? 'strength, distance, steps' : 'strength, distance';
+	if (raw === null || raw === undefined) return { strength: 1, distance: 1, steps: 1, shadow: 0 };
+	const keys = marches ? 'strength, distance, steps, shadow' : 'strength, distance';
 	if (typeof raw !== 'object' || Array.isArray(raw)) {
 		throw new TypeError(`${what}: bump wants { ${keys} }, like { distance: 0.05 }`);
 	}
 	for (const key of Object.keys(raw)) {
-		if (key === 'steps' && !marches) {
+		if ((key === 'steps' || key === 'shadow') && !marches) {
 			throw new TypeError(
-				`${what}: bump.steps is only on the material's own bump — a layer's height is one step`
+				`${what}: bump.${key} is only on the material's own bump — a layer's height is one step`
 			);
 		}
-		if (key !== 'strength' && key !== 'distance' && key !== 'steps') {
+		if (key !== 'strength' && key !== 'distance' && key !== 'steps' && key !== 'shadow') {
 			throw new TypeError(`${what}: bump has no option called '${key}' — it takes ${keys}`);
 		}
 	}
@@ -284,7 +285,11 @@ function readBump(raw, what, marches) {
 	if (!Number.isInteger(steps) || steps < 1 || steps > 64) {
 		throw new TypeError(`${what}: bump.steps wants a whole number from 1 to 64, not ${String(steps)}`);
 	}
-	return { strength, distance, steps };
+	const shadow = raw.shadow ?? 0;
+	if (typeof shadow !== 'number' || !Number.isFinite(shadow) || shadow < 0 || shadow > 1) {
+		throw new TypeError(`${what}: bump.shadow wants a number from 0 to 1, not ${String(shadow)}`);
+	}
+	return { strength, distance, steps, shadow };
 }
 
 // One layer, checked and reduced to the handful of facts the emitter needs.
@@ -374,6 +379,16 @@ function readLayer(raw, at) {
 	if (!Array.isArray(uvOffset) || uvOffset.length !== 2) {
 		throw new TypeError(`${label}: uvOffset wants [u, v]`);
 	}
+	const maskUvScale = raw.maskUvScale === undefined ? [1, 1]
+		: typeof raw.maskUvScale === 'number' ? [raw.maskUvScale, raw.maskUvScale]
+		: raw.maskUvScale;
+	if (!Array.isArray(maskUvScale) || maskUvScale.length !== 2) {
+		throw new TypeError(`${label}: maskUvScale wants a number, or [u, v]`);
+	}
+	const maskUvOffset = raw.maskUvOffset ?? [0, 0];
+	if (!Array.isArray(maskUvOffset) || maskUvOffset.length !== 2) {
+		throw new TypeError(`${label}: maskUvOffset wants [u, v]`);
+	}
 	// Whether the scale and offset above are a window into the image or a tiling
 	// of it. See `layerUv` for what changes and why the two cannot both be the
 	// same pair of numbers.
@@ -414,7 +429,7 @@ function readLayer(raw, at) {
 	// defaults, which are a strength and a distance of 1 — a metre of relief,
 	// which is a great deal of it and is what the file says when it says nothing.
 	const height = checkTexture(raw.height, `${label}: height`);
-	const { steps: _steps, ...bump } = readBump(raw.bump, label, false);
+	const { steps: _steps, shadow: _shadow, ...bump } = readBump(raw.bump, label, false);
 
 	return {
 		at,
@@ -442,6 +457,8 @@ function readLayer(raw, at) {
 		invert: raw.invert === true,
 		uvScale,
 		uvOffset,
+		maskUvScale,
+		maskUvOffset,
 		uvWindow,
 		enabled: raw.enabled !== false,
 		animated: raw.animated === true,
@@ -646,11 +663,35 @@ function emit(base, layers, prelude = '') {
 		// A tap per step at most; the march fades to none where it cannot be seen.
 		stats.taps += base.bump.steps;
 		stats.sampleGradTaps += base.bump.steps;
-		body.push(
-			`    float bh;`,
-			`    float2 puv = parallax_occlusion_uv(s, s.textures.base_height_map, s.uv, ddx(s.uv), ddy(s.uv), `
-			+ `${num(base.depth, 'LayeredMaterial: bump')}, ${base.bump.steps}u, bh);`
-		);
+		const depthLit = num(base.depth, 'LayeredMaterial: bump');
+		if (base.bump.shadow > 0) {
+			body.push(
+				`    float2 bdx = ddx(s.uv);`,
+				`    float2 bdy = ddy(s.uv);`,
+				`    float bh;`,
+				`    float3 bdu;`,
+				`    float3 bdv;`,
+				`    float bpx;`,
+				`    bool bhb;`,
+				`    bool bhh;`,
+				`    float2 puv = parallax_occlusion_uv(s, s.textures.base_height_map, s.uv, bdx, bdy, ddx(s.position), ddy(s.position), ${depthLit}, ${base.bump.steps}u, bh, bdu, bdv, bpx, bhb, bhh);`,
+				`    if (bhb && push.frame[0].lighting.y > 0.0) {`,
+				`        Light bsun = frame_sun(push.frame);`,
+				`        if (bsun.meta.z == LIGHT_DIRECTIONAL) {`,
+				`            float breach;`,
+				`            float3 btoward = light_toward(bsun.direction, s.position, breach);`,
+				`            float blit = parallax_self_shadow_basis(s.normal, bdu, bdv, bpx, s.textures.base_height_map, puv, bdx, bdy, ${depthLit} * s.scale, bh, bhh, btoward);`,
+				`            s.shadow *= lerp(1.0, blit, ${num(base.bump.shadow, 'LayeredMaterial: bump.shadow')});`,
+				`        }`,
+				`    }`
+			);
+		} else {
+			body.push(
+				`    float bh;`,
+				`    float2 puv = parallax_occlusion_uv(s, s.textures.base_height_map, s.uv, ddx(s.uv), ddy(s.uv), `
+				+ `${depthLit}, ${base.bump.steps}u, bh);`
+			);
+		}
 		if (anyMask) {
 			body.push(`    float2 muv = s.mesh_uv + parallax_mesh_shift(puv - s.uv);`);
 			mask_uv = 'muv';
@@ -852,7 +893,16 @@ function emit(base, layers, prelude = '') {
 			const name = `layer${i}_mask`;
 			textures[name] = layer.maskTexture;
 			layer.samplers.mask = name;
-			w = `${read(name, mask_uv)}.${layer.channel}`;
+			const [msu, msv] = layer.maskUvScale;
+			const [mou, mov] = layer.maskUvOffset;
+			let mcoord = mask_uv;
+			if (msu !== 1 || msv !== 1) {
+				mcoord = `${mcoord} * float2(${num(msu, `${layer.label}: maskUvScale[0]`)}, ${num(msv, `${layer.label}: maskUvScale[1]`)})`;
+			}
+			if (mou !== 0 || mov !== 0) {
+				mcoord = `${mcoord} + float2(${num(mou, `${layer.label}: maskUvOffset[0]`)}, ${num(mov, `${layer.label}: maskUvOffset[1]`)})`;
+			}
+			w = `${read(name, mcoord)}.${layer.channel}`;
 		} else if (layer.channel !== null) {
 			w = `mask.${layer.channel}`;
 		}

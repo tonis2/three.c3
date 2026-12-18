@@ -1944,6 +1944,8 @@ struct MeshMaterialRecord
 	float height_scale;
 	float[<2>] uv_scale;
 	float[<2>] uv_offset;
+	float[<2>] mask_uv_scale;
+	float[<2>] mask_uv_offset;
 }
 
 <*
@@ -2187,6 +2189,8 @@ struct LayerRecord
 	float bump_distance;
 	float[<2>] uv_scale;
 	float[<2>] uv_offset;
+	float[<2>] mask_uv_scale;
+	float[<2>] mask_uv_offset;
 }
 
 <*
@@ -2253,6 +2257,8 @@ fn js::Value? js_mesh_layers(JsRuntime* self, AssetId id, uint index)
 			.bump_distance = layer.bump_distance,
 			.uv_scale = { layer.uv_scale[0], layer.uv_scale[1] },
 			.uv_offset = { layer.uv_offset[0], layer.uv_offset[1] },
+			.mask_uv_scale = { layer.mask_uv_scale[0], layer.mask_uv_scale[1] },
+			.mask_uv_offset = { layer.mask_uv_offset[0], layer.mask_uv_offset[1] },
 		};
 		self.js.push(layers, self.js.@object_of(record)!);
 	}

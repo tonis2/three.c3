@@ -130,6 +130,9 @@ struct GpuLayer
 	// material that already tiles. Scale 1 offset 0 for a layer that states none.
 	float[2] uv_scale;
 	float[2] uv_offset;
+	// Optional KHR_texture_transform on `mask.texture` (scale 1, offset 0 when absent).
+	float[2] mask_uv_scale;
+	float[2] mask_uv_offset;
 	// The extension's `LayerBlendMode` and `LayerMaskChannel` ordinals, passed
 	// through to the JS side as numbers and turned into names there. Kept as the
 	// enum's own numbering rather than re-spelled, so the two ends cannot drift.
@@ -247,6 +250,9 @@ struct GpuMaterial
 	// setter would take, and is what a file that wrote none arrives with.
 	float[2] uv_scale;
 	float[2] uv_offset;
+	// Optional KHR_texture_transform on `mask.texture` (scale 1, offset 0 when absent).
+	float[2] mask_uv_scale;
+	float[2] mask_uv_offset;
 }
 
 <*
@@ -818,6 +824,9 @@ struct AssetMaterialRest
 	float emissive_strength;
 	float[2] uv_scale;
 	float[2] uv_offset;
+	// Optional KHR_texture_transform on `mask.texture` (scale 1, offset 0 when absent).
+	float[2] mask_uv_scale;
+	float[2] mask_uv_offset;
 	float uv_rotation;
 	float roughness;
 	float metallic;
@@ -5133,6 +5142,8 @@ fn void? Assets.load_material_layers(
 		GpuLayer layer = {
 			.uv_scale = uv.scale,
 			.uv_offset = uv.offset,
+			.mask_uv_scale = { 1, 1 },
+			.mask_uv_offset = { 0, 0 },
 			.base_color = {
 				source.baseColorFactor.x,
 				source.baseColorFactor.y,
@@ -5179,6 +5190,11 @@ fn void? Assets.load_material_layers(
 				stored.mask_texture = self.load_material_texture(
 					gpu, stream, images, source.mask.texture, ColorSpace.LINEAR
 				)!;
+				if (source.mask.texture.scale.x != 0.0f || source.mask.texture.scale.y != 0.0f)
+				{
+					stored.mask_uv_scale = { source.mask.texture.scale.x, source.mask.texture.scale.y };
+				}
+				stored.mask_uv_offset = { source.mask.texture.offset.x, source.mask.texture.offset.y };
 			}
 		}
 	}
@@ -5214,6 +5230,13 @@ fn void Assets.hoist_shared_mask(&self, Gpu* gpu, GpuLayers* out)
 	foreach (layer : out.layers)
 	{
 		if (layer.mask_texture < 0) continue;
+		if (math::abs(layer.mask_uv_scale[0] - 1.0f) > 1e-5f
+			|| math::abs(layer.mask_uv_scale[1] - 1.0f) > 1e-5f
+			|| math::abs(layer.mask_uv_offset[0]) > 1e-5f
+			|| math::abs(layer.mask_uv_offset[1]) > 1e-5f)
+		{
+			return;
+		}
 		if (shared < 0)
 		{
 			shared = layer.mask_texture;

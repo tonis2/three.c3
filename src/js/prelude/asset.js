@@ -314,6 +314,7 @@ export class MeshRef {
 				metallic: metalness, roughness, metallicRoughnessTexture: metallicRoughness,
 				heightTexture: layerHeight, bumpStrength: layerBumpStrength, bumpDistance: layerBumpDistance,
 				uvScale: [uvScaleU, uvScaleV], uvOffset: [uvOffsetU, uvOffsetV],
+				maskUvScale: [maskUvScaleU, maskUvScaleV], maskUvOffset: [maskUvOffsetU, maskUvOffsetV],
 			}) => ({
 				name,
 				enabled,
@@ -372,6 +373,10 @@ export class MeshRef {
 				// does both.
 				uvScale: [uvScaleU, uvScaleV],
 				uvOffset: [uvOffsetU, uvOffsetV],
+				...(maskUvScaleU === 1 && maskUvScaleV === 1 && maskUvOffsetU === 0 && maskUvOffsetV === 0 ? {} : {
+					maskUvScale: [maskUvScaleU, maskUvScaleV],
+					maskUvOffset: [maskUvOffsetU, maskUvOffsetV],
+				}),
 			})),
 		};
 	}
