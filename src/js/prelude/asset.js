@@ -163,10 +163,47 @@ export class MeshRef {
 
 	get bounds() { return refBounds(this, `asset.mesh(${JSON.stringify(this.name)}).bounds`); }
 
+	// Lightweight glTF material metadata read directly from the parsed document.
+	// Unlike `material`, reading this does not upload the mesh, decode textures,
+	// or retain any GPU handles that need disposing.
+	//
+	//     { name, alphaMode, alphaCutoff, doubleSided, baseColor,
+	//       emissive, emissiveIntensity, metalness, roughness, heightScale,
+	//       repeat, offset,
+	//       hasBaseColorMap, hasNormalMap, hasOcclusionMap,
+	//       hasMetallicRoughnessMap, hasEmissiveMap, hasHeightMap, hasLayers }
+	//
+	// `null` for a primitive that names no material (or a generated shape).
+	get materialInfo() {
+		const said = H.meshMaterialInfo(this._asset, this.mesh);
+		if (said === null) return null;
+		return {
+			name: said.name,
+			alphaMode: ALPHA_MODE_BY_ORDINAL[said.alphaMode] ?? 'OPAQUE',
+			alphaCutoff: said.alphaCutoff,
+			doubleSided: said.doubleSided,
+			baseColor: said.baseColor,
+			emissive: said.emissiveFactor,
+			emissiveIntensity: said.emissiveStrength,
+			metalness: said.metallic,
+			roughness: said.roughness,
+			heightScale: said.heightScale,
+			repeat: said.uvScale,
+			offset: said.uvOffset,
+			hasBaseColorMap: said.hasBaseColorMap,
+			hasNormalMap: said.hasNormalMap,
+			hasOcclusionMap: said.hasOcclusionMap,
+			hasMetallicRoughnessMap: said.hasMetallicRoughnessMap,
+			hasEmissiveMap: said.hasEmissiveMap,
+			hasHeightMap: said.hasHeightMap,
+			hasLayers: said.hasLayers,
+		};
+	}
+
 	// What this primitive's glTF material said — everything the loader used to
 	// drop on the floor.
 	//
-	//     { alphaMode, alphaCutoff, doubleSided,
+	//     { name, alphaMode, alphaCutoff, doubleSided,
 	//       normalMap,
 	//       emissive, emissiveMap, emissiveIntensity,
 	//       aoMap,
@@ -247,6 +284,7 @@ export class MeshRef {
 		const said = H.meshMaterial(this._asset, this.mesh);
 		if (said === null) return null;
 		return {
+			name: said.name,
 			alphaMode: ALPHA_MODE_BY_ORDINAL[said.alphaMode] ?? 'OPAQUE',
 			alphaCutoff: said.alphaCutoff,
 			doubleSided: said.doubleSided,

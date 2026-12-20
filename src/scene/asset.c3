@@ -220,6 +220,8 @@ struct GpuMaterial
 	// means "the default material" — `bool` rather than a sentinel index for
 	// `GpuLayers.present`'s reason: the zero fill is then the right answer.
 	bool present;
+	// The glTF material's name, owned by this record (empty when unnamed).
+	String name;
 	// `gltf::AlphaMode.ordinal` — OPAQUE, MASK or BLEND.
 	uint alpha_mode;
 	float alpha_cutoff;
@@ -5295,6 +5297,17 @@ fn void GpuMesh.free_layers(&self)
 }
 
 <*
+ Free the heap memory owned by a mesh's material record.
+ Safe on a record that was never present or already freed.
+*>
+fn void GpuMesh.free_material(&self)
+{
+	if (!self.material.present) return;
+	if (self.material.name.len > 0) self.material.name.free(mem);
+	self.material = { };
+}
+
+<*
  Give back the five images the glTF material named.
 
  Beside `release_layers` and called from the same three places, for the same
@@ -5310,7 +5323,7 @@ fn void GpuMesh.release_material(&self, Assets* assets, Gpu* gpu)
 	assets.release_texture(gpu, self.material.emissive_texture);
 	assets.release_texture(gpu, self.material.metallic_roughness_texture);
 	assets.release_texture(gpu, self.material.height_texture);
-	self.material = { };
+	self.free_material();
 }
 
 <*
@@ -5343,6 +5356,7 @@ fn void? Assets.load_material_record(
 
 	*out = {
 		.present = true,
+		.name = material.name.len > 0 ? material.name.copy(mem) : "",
 		.uv_scale = uv.scale,
 		.uv_offset = uv.offset,
 		.alpha_mode = (uint)material.alphaMode.ordinal,
@@ -5577,6 +5591,85 @@ fn int? Assets.load_asset_image(
 		owner.images.memo.push({ .image = image_index, .space = space, .texture = resolved });
 	}
 	return resolved;
+}
+
+struct MaterialInfo
+{
+	String name; // borrowed from Asset.stream.gltf.materials
+	uint alpha_mode;
+	float alpha_cutoff;
+	bool double_sided;
+	float[4] base_color;
+	float[3] emissive_factor;
+	float emissive_strength;
+	float metallic;
+	float roughness;
+	float height_scale;
+	float[2] uv_scale;
+	float[2] uv_offset;
+	bool has_base_color_map;
+	bool has_normal_map;
+	bool has_occlusion_map;
+	bool has_metallic_roughness_map;
+	bool has_emissive_map;
+	bool has_height_map;
+	bool has_layers;
+}
+
+excuse NO_MATERIAL;
+
+<*
+ Read a primitive's glTF material metadata without uploading the mesh or
+ retaining any GPU textures.
+
+ @param id : "Asset handle returned by load()"
+ @param mesh_index : "Flattened primitive index"
+ @return "Borrowed metadata valid until the asset is freed"
+ @return? NO_MATERIAL
+*>
+fn MaterialInfo? Assets.mesh_material_info(&self, AssetId id, uint mesh_index)
+{
+	Asset* owner = self.slot(id);
+	if (owner == null || !owner.has_stream) return NO_MATERIAL~;
+	if (mesh_index >= owner.meshes.len()) return NO_MATERIAL~;
+
+	int mat_idx = owner.meshes[mesh_index].gltf_material;
+	if (mat_idx < 0 || mat_idx >= owner.stream.gltf.materials.len()) return NO_MATERIAL~;
+
+	gltf::Material material = owner.stream.gltf.materials[mat_idx];
+	UvTransform uv = material_uv_transform(material);
+	bool plain_layers = material.layers_ext.present && !material.has_layers();
+	float height_scale = plain_layers ? (material.layers_ext.bump.strength * material.layers_ext.bump.distance) : 0.0f;
+	return (MaterialInfo){
+		.name = material.name,
+		.alpha_mode = (uint)material.alphaMode.ordinal,
+		.alpha_cutoff = material.alphaCutOff,
+		.double_sided = material.doubleSided,
+		.base_color = {
+			material.baseColorFactor[0],
+			material.baseColorFactor[1],
+			material.baseColorFactor[2],
+			material.baseColorFactor[3],
+		},
+		.emissive_factor = {
+			material.emissiveFactor[0],
+			material.emissiveFactor[1],
+			material.emissiveFactor[2],
+		},
+		.emissive_strength = material.emissiveStrength,
+		.metallic = material.metallicFactor,
+		.roughness = material.roughnessFactor,
+		.height_scale = height_scale,
+		.uv_scale = uv.scale,
+		.uv_offset = uv.offset,
+		.has_base_color_map = material.baseColorTexture.source >= 0,
+		.has_normal_map = material.normalTexture.source >= 0,
+		.has_occlusion_map = material.occlusionTexture.source >= 0,
+		.has_metallic_roughness_map = material.metallicRoughnessTexture.source >= 0,
+		.has_emissive_map = material.emissiveTexture.source >= 0,
+		.has_height_map = plain_layers && material.layers_ext.heightTexture.source >= 0,
+		.has_layers = material.has_layers(),
+	};
 }
 
 <*
@@ -6241,6 +6334,7 @@ fn void GpuMesh.free_buffers(&self, Gpu* gpu)
 	// every path owes, including `Assets.free`, which has already decided to
 	// destroy the table wholesale.
 	self.free_layers();
+	self.free_material();
 	if (self.name.len > 0) self.name.free(mem);
 	self.name = "";
 }

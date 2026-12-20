@@ -60,6 +60,7 @@ fn void? JsRuntime.bind_asset_verbs(&self, js::Value host)
 	self.js.@bind(host, "uploadMesh", &js_upload_mesh, self)!;
 	self.js.@bind(host, "meshLayers", &js_mesh_layers, self)!;
 	self.js.@bind(host, "meshMaterial", &js_mesh_material, self)!;
+	self.js.@bind(host, "meshMaterialInfo", &js_mesh_material_info, self)!;
 	self.js.@bind(host, "splitMesh", &js_split_mesh, self)!;
 	self.js.@bind(host, "merge", &js_merge, self)!;
 	self.js.@bind(host, "assetNodes", &js_asset_nodes, self)!;
@@ -1929,6 +1930,7 @@ fn js::Value? layer_texture(JsRuntime* self, int index) @local
 *>
 struct MeshMaterialRecord
 {
+	String name;
 	uint alpha_mode;
 	float alpha_cutoff;
 	bool double_sided;
@@ -1946,6 +1948,64 @@ struct MeshMaterialRecord
 	float[<2>] uv_offset;
 	float[<2>] mask_uv_scale;
 	float[<2>] mask_uv_offset;
+}
+
+struct MeshMaterialInfoRecord
+{
+	String name;
+	uint alpha_mode;
+	float alpha_cutoff;
+	bool double_sided;
+	float[<4>] base_color;
+	float[<3>] emissive_factor;
+	float emissive_strength;
+	float metallic;
+	float roughness;
+	float height_scale;
+	float[<2>] uv_scale;
+	float[<2>] uv_offset;
+	bool has_base_color_map;
+	bool has_normal_map;
+	bool has_occlusion_map;
+	bool has_metallic_roughness_map;
+	bool has_emissive_map;
+	bool has_height_map;
+	bool has_layers;
+}
+
+<*
+ `meshMaterialInfo(asset, mesh)` — read a primitive's glTF material metadata
+ from the parsed JSON without uploading the mesh or retaining GPU textures.
+
+ @return? js::THREW
+*>
+fn js::Value? js_mesh_material_info(JsRuntime* self, AssetId id, uint index)
+{
+	MaterialInfo? info = self.pass.assets.mesh_material_info(id, index);
+	if (catch info) return js::NULL;
+
+	MeshMaterialInfoRecord record = {
+		.name = info.name,
+		.alpha_mode = info.alpha_mode,
+		.alpha_cutoff = info.alpha_cutoff,
+		.double_sided = info.double_sided,
+		.base_color = { info.base_color[0], info.base_color[1], info.base_color[2], info.base_color[3] },
+		.emissive_factor = { info.emissive_factor[0], info.emissive_factor[1], info.emissive_factor[2] },
+		.emissive_strength = info.emissive_strength,
+		.metallic = info.metallic,
+		.roughness = info.roughness,
+		.height_scale = info.height_scale,
+		.uv_scale = { info.uv_scale[0], info.uv_scale[1] },
+		.uv_offset = { info.uv_offset[0], info.uv_offset[1] },
+		.has_base_color_map = info.has_base_color_map,
+		.has_normal_map = info.has_normal_map,
+		.has_occlusion_map = info.has_occlusion_map,
+		.has_metallic_roughness_map = info.has_metallic_roughness_map,
+		.has_emissive_map = info.has_emissive_map,
+		.has_height_map = info.has_height_map,
+		.has_layers = info.has_layers,
+	};
+	return self.js.@object_of(record);
 }
 
 <*
@@ -1967,6 +2027,7 @@ fn js::Value? js_mesh_material(JsRuntime* self, AssetId id, uint index)
 
 	GpuMaterial* material = &mesh.material;
 	MeshMaterialRecord record = {
+		.name = material.name,
 		.alpha_mode = material.alpha_mode,
 		.alpha_cutoff = material.alpha_cutoff,
 		.double_sided = material.double_sided,
