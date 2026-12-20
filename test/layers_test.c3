@@ -2016,3 +2016,87 @@ fn void a_clone_carries_what_was_set_after_construction() @test
 		);
 	};
 }
+
+<*
+ `instantiate({ parallax })` configures base height ray-marching and
+ self-shadowing (or disables it with `false`) without colliding in the shared
+ material cache, and `LayeredMaterial.bump` reads back the active base relief.
+*>
+fn void instantiate_parallax_option_and_bump_getter() @test
+{
+	@with_js_gpu(; three::JsRuntime* run)
+	{
+		String answer = script(run, "instantiate parallax option and bump getter", `
+			const asset = three.load("test/fixtures/layered.glb");
+			const findTerrain = (root) => {
+				let hit = null;
+				root.traverse((o) => { if (o.name === "terrain") hit = o; });
+				return hit.material;
+			};
+			const def = findTerrain(asset.instantiate("level", { materials: true }));
+			const pom = findTerrain(asset.instantiate("level", {
+				materials: true,
+				parallax: { steps: 16, shadow: 0.85 },
+			}));
+			const off = findTerrain(asset.instantiate("level", {
+				materials: true,
+				parallax: false,
+			}));
+			const cloned = pom.clone({ bump: { ...pom.bump, steps: 8 } });
+			const refuse = (fn) => { try { fn(); return ""; } catch (e) { return e.message; } };
+			return JSON.stringify({
+				defSteps: def.bump?.steps ?? null,
+				pomMatch: pom.bump !== null
+					&& pom.bump.strength === 0.5
+					&& Math.abs(pom.bump.distance - 0.1) < 1e-6
+					&& pom.bump.steps === 16
+					&& pom.bump.shadow === 0.85,
+				pomMarched: pom.fragment.includes("parallax_occlusion_uv(") && pom.fragment.includes("16u"),
+				pomShadow: pom.fragment.includes("parallax_self_shadow_basis("),
+				offBump: off.bump,
+				offHasBaseHeight: off.fragment.includes("base_height_map"),
+				clonedMatch: cloned.bump !== null
+					&& cloned.bump.strength === 0.5
+					&& Math.abs(cloned.bump.distance - 0.1) < 1e-6
+					&& cloned.bump.steps === 8
+					&& cloned.bump.shadow === 0.85,
+				clonedMarched8: cloned.fragment.includes("8u"),
+				badSteps: refuse(() => asset.instantiate("level", { materials: true, parallax: { steps: 0 } })),
+				badShadow: refuse(() => asset.instantiate("level", { materials: true, parallax: { shadow: 2 } })),
+			});
+		`)!!;
+		defer answer.free(mem);
+
+		test::@check(answer.contains(`\"defSteps\":1`), "default keeps 1-step parallax: %s", answer);
+		test::@check(
+			answer.contains(`\"pomMatch\":true`),
+			"parallax option sets bump.steps and bump.shadow: %s",
+			answer
+		);
+		test::@check(
+			answer.contains(`\"pomMarched\":true`) && answer.contains(`\"pomShadow\":true`),
+			"parallax option generates marched POM and self-shadowing: %s",
+			answer
+		);
+		test::@check(
+			answer.contains(`\"offBump\":null`) && answer.contains(`\"offHasBaseHeight\":false`),
+			"parallax: false removes base relief: %s",
+			answer
+		);
+		test::@check(
+			answer.contains(`\"clonedMatch\":true`) && answer.contains(`\"clonedMarched8\":true`),
+			"clone({ bump: { ...mat.bump, steps } }) overrides cleanly: %s",
+			answer
+		);
+		test::@check(
+			answer.contains("parallax.steps wants a whole number from 1 to 64"),
+			"invalid parallax.steps rejected: %s",
+			answer
+		);
+		test::@check(
+			answer.contains("parallax.shadow wants a number from 0 to 1"),
+			"invalid parallax.shadow rejected: %s",
+			answer
+		);
+	};
+}

@@ -491,6 +491,33 @@ export class MeshRef {
 // every value and identical in none of their objects — the slot index is the thing
 // that is actually the same. Everything else about a layer is a number, a string
 // or a boolean and stringifies as itself.
+function parseParallaxOption(raw) {
+	if (raw === undefined || raw === null) return null;
+	if (raw === false) return { enabled: false };
+	if (typeof raw !== 'object' || Array.isArray(raw)) {
+		throw new TypeError('parallax option wants false or { steps, shadow }, like { steps: 16, shadow: 0.85 }');
+	}
+	for (const key of Object.keys(raw)) {
+		if (key !== 'steps' && key !== 'shadow') {
+			throw new TypeError(`parallax option has no key called '${key}' — it takes steps, shadow`);
+		}
+	}
+	const out = { enabled: true };
+	if (raw.steps !== undefined) {
+		if (!Number.isInteger(raw.steps) || raw.steps < 1 || raw.steps > 64) {
+			throw new TypeError('parallax.steps wants a whole number from 1 to 64, not ' + String(raw.steps));
+		}
+		out.steps = raw.steps;
+	}
+	if (raw.shadow !== undefined) {
+		if (typeof raw.shadow !== 'number' || !Number.isFinite(raw.shadow) || raw.shadow < 0 || raw.shadow > 1) {
+			throw new TypeError('parallax.shadow wants a number from 0 to 1, not ' + String(raw.shadow));
+		}
+		out.shadow = raw.shadow;
+	}
+	return out;
+}
+
 function stackSignature(options) {
 	const at = (texture) => (texture ? texture._index() : -1);
 	return JSON.stringify({
@@ -1193,7 +1220,7 @@ export class Asset {
 	_instanceOptions(options) {
 		const {
 			skeleton = false, skinning = 'vertex', materials = false,
-			lights = false, camera = false, physics = false,
+			lights = false, camera = false, physics = false, parallax,
 		} = options || {};
 		return {
 			skeleton: !!skeleton,
@@ -1202,6 +1229,7 @@ export class Asset {
 			lights: !!lights,
 			camera,
 			physics: !!physics,
+			parallax: parseParallaxOption(parallax),
 		};
 	}
 
@@ -1650,7 +1678,7 @@ export class Asset {
 			// an object that has none.
 			if (mesh >= 0 && !(r === 1 && g === 1 && b === 1 && a === 1)) node.color = [r, g, b, a];
 			if (opt.materials && mesh >= 0) {
-				const imported = this._importedMaterial(node.geometry, cacheFor(ownerAsset));
+				const imported = this._importedMaterial(node.geometry, cacheFor(ownerAsset), opt.parallax);
 				if (imported) node.material = imported;
 			}
 			// Its pose is in the file's space, which already puts it where the file
@@ -1729,7 +1757,7 @@ export class Asset {
 	// single-sided material with no maps and this renderer's own surface defaults
 	// is exactly what the default material already is, and one material per mesh
 	// that changes no pixel is a handle per mesh for nothing.
-	_importedMaterial(ref, cache) {
+	_importedMaterial(ref, cache, parallax = null) {
 		const d = ref.material;
 		if (d === null) return null;
 
@@ -1745,7 +1773,7 @@ export class Asset {
 		// than what the surface is.
 		const stack = ref.layers;
 		if (stack !== null) {
-			const layered = this._layeredMaterial(ref, d, stack, { transparent, alphaTest, side }, cache);
+			const layered = this._layeredMaterial(ref, d, stack, { transparent, alphaTest, side }, cache, parallax);
 			// Null is a stack that would not build — the sampler budget, most likely.
 			// The mesh keeps whatever the plain path makes of the same material, which
 			// is its base colour, its base colour map and its normal map: a piece of
@@ -1762,8 +1790,11 @@ export class Asset {
 		// question is whether saying it changes anything. `scene/material.c3` has
 		// why they are 1 and 0.
 		const surface = d.roughness !== 1 || d.metalness !== 0;
+		const useHeight = d.heightMap !== null && !(parallax !== null && !parallax.enabled);
+		const heightSteps = (useHeight && parallax !== null && parallax.steps !== undefined) ? parallax.steps : undefined;
+		const heightShadow = (useHeight && parallax !== null && parallax.shadow !== undefined) ? parallax.shadow : undefined;
 		const maps = d.normalMap !== null || d.aoMap !== null
-			|| d.metalnessRoughnessMap !== null || d.heightMap !== null;
+			|| d.metalnessRoughnessMap !== null || useHeight;
 		if (!transparent && alphaTest === 0 && !d.doubleSided && !glow && !surface && !maps && !tiled) {
 			return null;
 		}
@@ -1777,7 +1808,8 @@ export class Asset {
 			d.aoMap ? d.aoMap._index() : -1,
 			d.metalnessRoughnessMap ? d.metalnessRoughnessMap._index() : -1,
 			d.emissiveMap ? d.emissiveMap._index() : -1,
-			d.heightMap ? d.heightMap._index() : -1, d.heightScale,
+			useHeight ? d.heightMap._index() : -1, useHeight ? d.heightScale : 0,
+			heightSteps ?? '', heightShadow ?? '',
 			d.emissive.join(','), d.emissiveIntensity,
 			// Two meshes tiled differently are two materials: the transform is a
 			// property of the pipeline's uniforms, not of the images in it, so a
@@ -1807,8 +1839,12 @@ export class Asset {
 			emissiveMap: d.emissiveMap,
 			emissive: d.emissive,
 			emissiveIntensity: d.emissiveIntensity,
-			heightMap: d.heightMap,
-			...(d.heightMap === null ? {} : { heightScale: d.heightScale }),
+			heightMap: useHeight ? d.heightMap : null,
+			...(useHeight ? {
+				heightScale: d.heightScale,
+				...(heightSteps !== undefined ? { parallaxSteps: heightSteps } : {}),
+				...(heightShadow !== undefined ? { parallaxShadow: heightShadow } : {}),
+			} : {}),
 		});
 		// After construction rather than in the options, because they are properties
 		// every material has — the two setters are the one place a zero repeat is
@@ -1862,9 +1898,22 @@ export class Asset {
 	// draws its stacks; throwing instead would lose a whole level to one surface.
 	// The warning names the mesh, once per distinct stack, because the fix is in
 	// the file and the file names the mesh.
-	_layeredMaterial(ref, d, stack, look, cache) {
+	_layeredMaterial(ref, d, stack, look, cache, parallax = null) {
+		let droppedHeight = null;
+		const reliefOverride = stack.height && parallax !== null
+			? (parallax.enabled
+				? {
+					bump: {
+						...stack.bump,
+						...(parallax.steps !== undefined ? { steps: parallax.steps } : {}),
+						...(parallax.shadow !== undefined ? { shadow: parallax.shadow } : {}),
+					},
+				}
+				: (() => { droppedHeight = stack.height; return { height: null, bump: undefined }; })())
+			: {};
 		const options = {
 			...stack,
+			...reliefOverride,
 			...(d.normalMap === null ? {} : { normal: d.normalMap }),
 			...(d.metalnessRoughnessMap === null ? {} : { metalnessRoughnessMap: d.metalnessRoughnessMap }),
 			...(d.aoMap === null ? {} : { aoMap: d.aoMap }),
@@ -1913,6 +1962,7 @@ export class Asset {
 			// is about to build a material out of those very textures.
 			for (const texture of stackTextures(stack)) texture.dispose();
 		}
+		if (built !== null && droppedHeight !== null) droppedHeight.dispose();
 		// After the construction rather than in the options: a cut-out and a glow are
 		// properties every material has and not ones a stack declares.
 		if (built !== null && look.alphaTest > 0) built.alphaTest = look.alphaTest;

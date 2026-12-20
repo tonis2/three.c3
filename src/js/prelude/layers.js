@@ -1405,6 +1405,7 @@ export class LayeredMaterial extends ShaderMaterial {
 		// `_built` and `_generated` are what each sampler and generated uniform
 		// started as, so a clone can tell a later swap from the description.
 		this._options = { ...options, layers: raw.map(l => ({ ...l })) };
+		this._baseBump = base.height !== null ? { ...bump } : null;
 		this._own = Object.keys(own);
 		this._built = textures;
 		this._generated = uniforms;
@@ -1458,6 +1459,11 @@ export class LayeredMaterial extends ShaderMaterial {
 			);
 		}
 	}
+
+	// The base material's relief ({ strength, distance, steps, shadow }), or null
+	// when the stack has no base height map. Read-only because `steps` and
+	// `shadow` are baked into the generated source; pass a new one to `clone({ bump })`.
+	get bump() { return this._baseBump === null ? null : { ...this._baseBump }; }
 
 	// A new LayeredMaterial from this one's options, with `changes` laid over
 	// them: `mat.clone({ vertex, uniforms, prelude })` adds a cut to a stack that
