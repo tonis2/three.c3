@@ -74,10 +74,11 @@ fn void a_file_without_the_option_collides_as_it_always_did() @test
  With the option on, the file's colliders decide the index and nothing else is
  in it.
 
- Seven colliders for seven authored bodies: the ground's mesh collider on the
- drawing itself, and a proxy each for the five implicit shapes and the trigger.
- The plant is drawn and swept by nothing, which is the whole point — and it is
- still eight draw calls, so nothing was taken out of the picture.
+ Six solid colliders for seven authored bodies: the ground's mesh collider on
+ the drawing itself, and a proxy each for the five implicit shapes. The trigger
+ proxy stays out of solid sweeps (`collides = false`), and the plant is drawn
+ and swept by nothing — still eight draw calls, so nothing was taken out of the
+ picture.
 *>
 fn void the_file_says_what_collides() @test
 {
@@ -92,17 +93,19 @@ fn void the_file_says_what_collides() @test
 			const plant = scene.getObjectByName('plant');
 			const ground = scene.getObjectByName('ground');
 			const crate = scene.getObjectByName('crate');
+			const trigProxy = scene.getObjectByName('trigger_zone.collider');
 			return [
 				s.colliders, s.drawCalls,
 				plant.collides, ground.collides, crate.collides,
+				trigProxy ? trigProxy.collides : 'missing',
 			].join(',');
 		`);
 		defer result.free();
 
 		test::@check(result.ok, "the file loaded: %s", result.error);
 		test::@check(
-			result.value == `"7,8,false,true,false"`,
-			"seven authored colliders over eight drawings, the plant out and the ground in; got %s",
+			result.value == `"6,8,false,true,false,false"`,
+			"six solid colliders over eight drawings, plant and trigger out, ground in; got %s",
 			result.value
 		);
 	};

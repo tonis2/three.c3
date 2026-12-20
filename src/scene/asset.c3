@@ -1849,7 +1849,7 @@ fn void Assets.flatten_node(
 	// child below and its drawing is out with the rest.
 	AssetBody* body = authored && source.body >= 0 ? &loaded.bodies[(sz)source.body] : null;
 	bool draws_collide = !authored
-		|| (body != null && body.has_collider && body.proxy < 0 && body.geometry_node == (int)index);
+		|| (body != null && body.has_collider && !body.trigger && body.proxy < 0 && body.geometry_node == (int)index);
 	// A proxy is placed only where there is one to place: a file loaded with no
 	// device has none, and a mesh collider never had one.
 	int proxy = body != null && body.has_collider && body.proxy >= 0 ? body.proxy : -1;
@@ -2117,7 +2117,7 @@ fn void Assets.flatten_external_copy(
 			bool authored = physics && target.has_physics;
 			AssetBody* body = authored && tn.body >= 0 ? &target.bodies[(sz)tn.body] : null;
 			bool draws_collide = !authored
-				|| (body != null && body.has_collider && body.proxy < 0 && body.geometry_node == single_idx);
+				|| (body != null && body.has_collider && !body.trigger && body.proxy < 0 && body.geometry_node == single_idx);
 			int carried = (body != null && body.gltf_node == single_idx && body.proxy < 0) ? tn.body : -1;
 			out.push({
 				.name = tn.name,
@@ -2214,7 +2214,7 @@ fn PlacedNode collider_proxy(AssetId asset, AssetBody* body, AssetNode* source, 
 		.scale = scale,
 		.color = NO_TINT,
 		.skin = -1,
-		.collides = true,
+		.collides = !body.trigger,
 		.collision_only = true,
 		.file_body = -1,
 	};

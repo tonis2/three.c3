@@ -1458,6 +1458,27 @@ export class Asset {
 				// arrangement, made from a class instead of a file.
 				const shaped = (body.proxy && object.children.find((c) => c.collisionOnly)) || object;
 				if (!shaped.geometry) {
+					if (kind === 'static' && body.shape === 'mesh') {
+						// A multi-primitive glTF mesh flattens into a group whose geometry
+						// lives on its primitive children at identity under `object`.
+						const prims = object.children.filter((c) => c.geometry && !c.collisionOnly);
+						if (prims.length) {
+							let first = null;
+							for (let i = 0; i < prims.length; i++) {
+								const part = new Mesh(prims[i].geometry);
+								part.name = `${object.name}.body.${i}`;
+								part.visible = false;
+								part.collides = false;
+								copyPlacement(part, object);
+								scene.add(part);
+								scene.physics.add(part, spec);
+								if (body.filtered) filtered++;
+								if (!first) first = part;
+							}
+							made.set(body.node, first);
+							continue;
+						}
+					}
 					skipped.push(`${body.name} has no mesh for the solver to measure`);
 					continue;
 				}
