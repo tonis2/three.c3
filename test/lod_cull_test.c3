@@ -617,7 +617,8 @@ fn void mesh_cluster_builder_and_compute_cull_shaders_compile() @test
 
 fn void gpu_compute_cluster_and_instance_culling_render_cleanly() @test
 {
-	three::Engine engine;
+	three::Engine* engine = mem::new(three::Engine);
+	defer free(engine);
 	engine.open(256, 256, headless: true)!!;
 	defer engine.close();
 
@@ -842,7 +843,8 @@ fn void opaque_render_order_and_front_to_back_sorting() @test
 
 fn void js_render_order_and_opaque_front_to_back_bindings() @test
 {
-	three::Engine engine;
+	three::Engine* engine = mem::new(three::Engine);
+	defer free(engine);
 	engine.open(64, 64, headless: true)!!;
 	defer engine.close();
 
@@ -989,7 +991,8 @@ fn void ritter_bounding_sphere_is_conservative_and_tighter_than_aabb() @test
 
 fn void gpu_cull_smart_gating_unified_dispatch_and_general_instances() @test
 {
-	three::Engine engine;
+	three::Engine* engine = mem::new(three::Engine);
+	defer free(engine);
 	engine.open(256, 256, headless: true)!!;
 	defer engine.close();
 

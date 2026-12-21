@@ -174,6 +174,12 @@ fn uint light_shadow_pack(uint mode, uint size) @inline => ((mode & 3) << 16) | 
 // lightmapped receiver skips it. Bit 18 of the same field, above the shadow
 // mode, and the one bit of `meta.w` a shader reads.
 const uint LIGHT_BAKED = 1u << 18;
+// Packed into `FrameSun.meta.w` (never on `Lighting.lights[0]`) when a second
+// whole-scene far cascade lives at `shadow_views[sun.meta.y + 1]`.
+const uint SUN_SHADOW_FAR = 1u << 19;
+const uint SUN_SHADOW_FAR_BLEND_SHIFT = 20;
+const float SHADOW_DEFAULT_FAR_BLEND = 0.12f;
+const float SHADOW_MAX_FAR_BLEND = 0.45f;
 fn bool light_is_baked(Light light) @inline => (light.meta[3] & LIGHT_BAKED) != 0;
 
 struct ShadowViewKey
@@ -372,9 +378,9 @@ fn uint ShadowViewSet.admit(&self, ShadowViewKey key, uint size, usz bytes_per_t
 
 // Call for every candidate before admission. This two-phase mark stops an
 // early high-priority light recycling the cached slot of a later candidate.
-fn void ShadowViewSet.want_light(&self, uint stable_light, ShadowViewKind kind)
+fn void ShadowViewSet.want_light(&self, uint stable_light, ShadowViewKind kind, uint count = 0)
 {
-	uint parts = shadow_view_parts(kind);
+	uint parts = count > 0 ? count : shadow_view_parts(kind);
 	for (uint part = 0; part < parts; part++)
 	{
 		uint at = self.find({ .light = stable_light, .part = part, .kind = kind });
@@ -492,12 +498,23 @@ struct ShadowSettings
 	bool follow;
 
 	// Explicit world-space focus sphere `{ focus_center, focus_radius }`. When `focus_radius > 0`,
-	// locks the sun shadow box tightly to that sphere instead of tracking camera view_sphere.
+	// locks the sun shadow box to that sphere instead of tracking camera view_sphere.
 	Vec3 focus_center;
 	float focus_radius;
+	// Whether an explicit focus sphere uses `SHADOW_FIT_SLACK` hysteresis so walking
+	// inside the box avoids per-frame static shadow rebuilds.
+	bool focus_stable;
 
 	// Minimum rigid caster bounding radius in shadow texels (0 disables size culling).
 	float min_caster_texels;
+
+	// Optional whole-scene far sun cascade (`far_size > 0` enables it). Stays static-cached
+	// while the near cascade follows the camera or focus sphere.
+	uint far_size;
+	// Fraction of the near cascade's UV edge blended into the far cascade (0..0.45).
+	float far_blend;
+	// Minimum rigid caster bounding radius in far-cascade texels (0 disables far culling).
+	float far_min_caster_texels;
 }
 
 // The settings a shadow map starts on, and the ones a fresh `Scene` carries.
@@ -508,6 +525,7 @@ const ShadowSettings DEFAULT_SHADOW = {
 	.bias = 0.0,
 	.intensity = 1.0,
 	.follow = true,
+	.far_blend = SHADOW_DEFAULT_FAR_BLEND,
 };
 
 const uint POINT_SHADOW_MAX_SIZE = 2048;
@@ -574,6 +592,28 @@ fn void PointShadowMap.apply(&self, PointShadowSettings settings)
  did; what the split buys is a `Scene` being able to hold five numbers without
  holding a Vulkan image.
 *>
+// Compact light-space fit cache reused while the sun direction, scene depth
+// range, and focus footprint remain enclosed (`stable: true`).
+struct ShadowFitCache
+{
+	Vec3 direction;
+	Vec3 eye_center;
+	float eye_radius;
+	float low_x;
+	float low_y;
+	float extent;
+	float near;
+	float far;
+	bool valid;
+}
+
+fn Matrix4f light_view_matrix(Vec3 direction, Vec3 centre, float radius) @inline
+{
+	Vec3 up = { 0, 1, 0 };
+	if (math::abs(direction.y) > 0.999f) up = { 0, 0, 1 };
+	return matrix::look_at{float}(centre + direction * (radius * 2.0f), centre, up);
+}
+
 struct ShadowMap
 {
 	inline ShadowSettings settings;
@@ -583,18 +623,17 @@ struct ShadowMap
 	// against `size` rather than trusted, because a script may write `size` at any
 	// moment and the image can only change between frames.
 	uint created;
+	// Resolved tile size of the optional far whole-scene cascade (0 when off).
+	uint far_created;
 	// How many buckets the last static rebuild drew, reported beside `draws`.
 	uint static_draws;
 	// ---- the fit, as it last landed ----
 
-	<*
-	 The pieces `fit` needs to answer "is the box I already have still good?".
-
-	 Kept apart from `light_view_projection` because that is the *product* and this
-	 is the arithmetic: a projection matrix can be compared for equality but cannot
-	 be asked whether a box is inside the region it covers, which is exactly the
-	 question hysteresis is.
-	*>
+	ShadowFitCache far_cache;
+	// The pieces `fit` needs to answer "is the box I already have still good?".
+	Vec3 fit_direction;
+	Vec3 fit_eye_center;
+	float fit_eye_radius;
 	Matrix4f fit_view;
 	float fit_low_x;
 	float fit_low_y;
@@ -645,6 +684,7 @@ struct ShadowMap
 	// scene's size and the map's size without anybody setting them.
 	float texel;
 	float normal_offset;
+	bool far_live;
 	<*
 	 Whether this frame has a shadow pass at all.
 
@@ -674,9 +714,11 @@ fn void ShadowMap.apply(&self, ShadowSettings settings)
 	self.settings = settings;
 	self.light_view_projection = matrix::IDENTITY4{float};
 	self.live = false;
+	self.far_live = false;
 	self.draws = 0;
 	self.static_draws = 0;
 	self.has_fit = false;
+	self.far_cache.valid = false;
 }
 
 // The settings a shadow map starts at.
@@ -848,10 +890,66 @@ fn void ShadowMap.fit(
 	// Degenerate on any axis means nobody supplied one, or the camera is looking
 	// away from the scene entirely. The whole box is the honest answer to both.
 	Vec3 span3 = focus.size();
-	if (span3.x <= 0.0f || span3.y <= 0.0f || span3.z <= 0.0f)
+	bool whole_scene = span3.x <= 0.0f || span3.y <= 0.0f || span3.z <= 0.0f;
+	if (whole_scene)
 	{
 		focus = bounds;
 		focus_radius = 0;
+	}
+
+	uint texels = self.created > 0 ? self.created : self.size;
+
+	// If a stable fit is already in hand for the same sun direction, test bounds
+	// and focus against the cached light view rather than a re-centred one so a
+	// dynamic object nudging `Scene.bounds` (spinning sails, rising particles)
+	// does not churn the static shadow cache every frame.
+	if (stable && self.has_fit && self.fit_direction == direction)
+	{
+		collision::Aabb3 cached_box = bounds.transform_matrix(self.fit_view);
+		float cached_near = -cached_box.max.z;
+		float cached_far  = -cached_box.min.z;
+		if (cached_near >= self.fit_near && cached_far <= self.fit_far)
+		{
+			float cached_ceiling = math::max(cached_box.max.x - cached_box.min.x, cached_box.max.y - cached_box.min.y);
+			bool cached_sphere = focus_radius > 1e-4f && focus_radius * 2.0f < cached_ceiling;
+			collision::Aabb3 cached_lit = focus.transform_matrix(self.fit_view);
+			float wanted_extent;
+			if (cached_sphere)
+			{
+				Vec3 middle = transform_point(self.fit_view, focus.center());
+				cached_lit = {
+					.min = { middle.x - focus_radius, middle.y - focus_radius, cached_lit.min.z },
+					.max = { middle.x + focus_radius, middle.y + focus_radius, cached_lit.max.z },
+				};
+				wanted_extent = focus_radius * 2.0f;
+			}
+			else
+			{
+				wanted_extent = whole_scene ? cached_ceiling : (focus.max - focus.min).length();
+			}
+			cached_lit.min.x = math::max(cached_lit.min.x, cached_box.min.x);
+			cached_lit.min.y = math::max(cached_lit.min.y, cached_box.min.y);
+			cached_lit.max.x = math::min(cached_lit.max.x, cached_box.max.x);
+			cached_lit.max.y = math::min(cached_lit.max.y, cached_box.max.y);
+			if (cached_lit.min.x > cached_lit.max.x || cached_lit.min.y > cached_lit.max.y) cached_lit = cached_box;
+			wanted_extent *= SHADOW_FIT_SLACK;
+			if (!whole_scene && wanted_extent > cached_ceiling * SHADOW_FIT_SLACK) wanted_extent = cached_ceiling * SHADOW_FIT_SLACK;
+			if (cached_lit.min.x >= self.fit_low_x && cached_lit.min.y >= self.fit_low_y
+				&& cached_lit.max.x <= self.fit_low_x + self.fit_extent
+				&& cached_lit.max.y <= self.fit_low_y + self.fit_extent
+				&& wanted_extent * 2.0f >= self.fit_extent)
+			{
+				float per_texel = self.fit_extent / (float)texels;
+				self.light_view_projection = matrix::ortho{float}(
+					self.fit_low_x, self.fit_low_x + self.fit_extent,
+					self.fit_low_y, self.fit_low_y + self.fit_extent,
+					self.fit_near, self.fit_far
+				).mul(self.fit_view);
+				self.texel = 1.0f / (float)texels;
+				self.normal_offset = per_texel * SHADOW_NORMAL_OFFSET_TEXELS;
+				return;
+			}
+		}
 	}
 
 	// The cap, and it decides which of the two focus shapes below is used as well
@@ -865,10 +963,6 @@ fn void ShadowMap.fit(
 	float extent;
 	if (sphere)
 	{
-		// A view matrix is a rotation and a translation, so it takes a sphere to a
-		// sphere: the light-space square is the transformed centre and the same
-		// radius, exactly. Nothing is re-bounded, which is the whole point — a
-		// re-bounded box is a box and grows as it turns.
 		Vec3 middle = transform_point(view, focus.center());
 		lit = {
 			.min = { middle.x - focus_radius, middle.y - focus_radius, lit.min.z },
@@ -878,74 +972,36 @@ fn void ShadowMap.fit(
 	}
 	else
 	{
-		// The diagonal, so that orbiting the camera cannot change it — and capped at
-		// the scene's own light-space extent, so a camera which frames everything is
-		// fitted exactly as it was before this existed.
-		//
-		// It is the *box's* diagonal and so it does still change: an axis-aligned
-		// box around an oriented frustum grows as it yaws. That is what
-		// `Camera.view_sphere` and the branch above exist to take away, and this
-		// half is what a caller that hands over a plain box still gets.
-		extent = (focus.max - focus.min).length();
+		extent = whole_scene ? ceiling : (focus.max - focus.min).length();
 	}
-	// Only where the focus and the scene overlap needs texels: see the header's
-	// last point. The square is at least as big as this overlap in both cases
-	// above, so centring on it covers it. A focus that misses the scene altogether
-	// has nothing to say, and the scene is fitted instead.
 	lit.min.x = math::max(lit.min.x, box.min.x);
 	lit.min.y = math::max(lit.min.y, box.min.y);
 	lit.max.x = math::min(lit.max.x, box.max.x);
 	lit.max.y = math::min(lit.max.y, box.max.y);
 	if (lit.min.x > lit.max.x || lit.min.y > lit.max.y) lit = box;
-	// The slack is applied before the cap, so a scene the camera can see all of is
-	// fitted to the scene either way and pays nothing for hysteresis it cannot use.
+	float max_extent = stable ? ceiling * SHADOW_FIT_SLACK : ceiling;
 	if (stable) extent *= SHADOW_FIT_SLACK;
-	if (extent > ceiling || extent <= 1e-4f) extent = ceiling;
+	if (extent > max_extent || extent <= 1e-4f) extent = max_extent;
 	if (extent <= 1e-4f) extent = 1.0f;
-
-	uint texels = self.created > 0 ? self.created : self.size;
 
 	// A right-handed eye looks down -Z, so everything in front of it has a negative
 	// z and the ortho's near and far are the *distances* — which is the sign flip
-	// that turns the box's z range into them. Getting this backwards is an empty
-	// map with nothing in the pass to say so.
-	float near = -box.max.z;
-	float far  = -box.min.z;
+	// that turns the box's z range into them.
+	float depth_pad = stable ? math::max(2.0f, radius * 0.08f) : 0.0f;
+	float near = -box.max.z - depth_pad;
+	float far  = -box.min.z + depth_pad;
 	if (near < 0.01f) near = 0.01f;
 	if (far <= near) far = near + 1.0f;
 
-	// The square already in hand, if it still covers what has to be covered. The
-	// view matrix and the depth range have to be the same ones — they come from
-	// `bounds` and from the light, so a scene that grew or a sun that turned fails
-	// here — and then the question is only whether the focus is inside the box,
-	// which is the exact condition for the map still being right rather than a
-	// heuristic for it. The half-size test is what lets density come back after a
-	// zoom.
-	bool keep = stable && self.has_fit && self.fit_near == near && self.fit_far == far && self.fit_view.m == view.m
-		&& lit.min.x >= self.fit_low_x && lit.min.y >= self.fit_low_y && lit.max.x <= self.fit_low_x
-		+ self.fit_extent && lit.max.y <= self.fit_low_y + self.fit_extent && extent * 2.0f >= self.fit_extent;
+	float per_texel = extent / (float)texels;
+	float low_x = (lit.min.x + lit.max.x - extent) * 0.5f;
+	float low_y = (lit.min.y + lit.max.y - extent) * 0.5f;
+	low_x = math::floor(low_x / per_texel) * per_texel;
+	low_y = math::floor(low_y / per_texel) * per_texel;
 
-	float low_x;
-	float low_y;
-	if (keep)
-	{
-		low_x = self.fit_low_x;
-		low_y = self.fit_low_y;
-		extent = self.fit_extent;
-	}
-	else
-	{
-		float per_texel = extent / (float)texels;
-		// Centred on the focus, then floored onto the texel grid. `math::floor` and
-		// not a cast: the light-space origin is negative about as often as it is
-		// positive, and a cast truncates towards zero, which snaps the two halves of
-		// the world onto two different grids.
-		low_x = (lit.min.x + lit.max.x - extent) * 0.5f;
-		low_y = (lit.min.y + lit.max.y - extent) * 0.5f;
-		low_x = math::floor(low_x / per_texel) * per_texel;
-		low_y = math::floor(low_y / per_texel) * per_texel;
-	}
-
+	self.fit_direction = direction;
+	self.fit_eye_center = centre;
+	self.fit_eye_radius = radius;
 	self.fit_view = view;
 	self.fit_low_x = low_x;
 	self.fit_low_y = low_y;
@@ -954,19 +1010,60 @@ fn void ShadowMap.fit(
 	self.fit_far = far;
 	self.has_fit = true;
 
-	float per_texel = extent / (float)texels;
-
 	self.light_view_projection = matrix::ortho{float}(low_x, low_x + extent, low_y, low_y + extent, near, far)
 		.mul(view);
 
 	self.texel = 1.0f / (float)texels;
-
-	// The world size of one texel, times the standard two. `fit` is the only place
-	// that knows both halves of that product — the box's extent and the map's
-	// resolution — which is why the offset is derived here and not set. It follows
-	// the focus rather than the scene, so a tighter fit tightens the offset with it
-	// instead of leaving a peter-pan gap tuned for a coarser map.
 	self.normal_offset = per_texel * SHADOW_NORMAL_OFFSET_TEXELS;
+}
+
+<*
+ Fits the optional whole-scene far cascade using its own compact hysteresis cache
+ so moving dynamic geometry does not invalidate it.
+*>
+fn void ShadowMap.fit_far_cascade(&self, float[4] light, collision::Aabb3 bounds, bool stable = false)
+{
+	ShadowMap far_fit;
+	far_fit.size = self.far_size;
+	far_fit.created = self.far_created > 0 ? self.far_created : self.far_size;
+	if (self.far_cache.valid)
+	{
+		far_fit.fit_direction = self.far_cache.direction;
+		far_fit.fit_eye_center = self.far_cache.eye_center;
+		far_fit.fit_eye_radius = self.far_cache.eye_radius;
+		far_fit.fit_view = light_view_matrix(self.far_cache.direction, self.far_cache.eye_center,
+			self.far_cache.eye_radius);
+		far_fit.fit_low_x = self.far_cache.low_x;
+		far_fit.fit_low_y = self.far_cache.low_y;
+		far_fit.fit_extent = self.far_cache.extent;
+		far_fit.fit_near = self.far_cache.near;
+		far_fit.fit_far = self.far_cache.far;
+		far_fit.has_fit = true;
+	}
+	far_fit.fit(light, bounds, stable: stable);
+	self.far_cache = {
+		.direction = far_fit.fit_direction,
+		.eye_center = far_fit.fit_eye_center,
+		.eye_radius = far_fit.fit_eye_radius,
+		.low_x = far_fit.fit_low_x,
+		.low_y = far_fit.fit_low_y,
+		.extent = far_fit.fit_extent,
+		.near = far_fit.fit_near,
+		.far = far_fit.fit_far,
+		.valid = far_fit.has_fit,
+	};
+}
+
+fn Matrix4f ShadowMap.far_projection(&self)
+{
+	if (!self.far_cache.valid) return matrix::IDENTITY4{float};
+	Matrix4f view = light_view_matrix(self.far_cache.direction, self.far_cache.eye_center,
+		self.far_cache.eye_radius);
+	return matrix::ortho{float}(
+		self.far_cache.low_x, self.far_cache.low_x + self.far_cache.extent,
+		self.far_cache.low_y, self.far_cache.low_y + self.far_cache.extent,
+		self.far_cache.near, self.far_cache.far
+	).mul(view);
 }
 
 <*
@@ -981,6 +1078,16 @@ fn float[4] ShadowMap.params(&self)
 {
 	if (!self.live) return { 0, 0, 0, 0 };
 	return { self.texel, self.bias, self.normal_offset, self.intensity };
+}
+
+fn float[4] ShadowMap.far_params(&self)
+{
+	if (!self.far_live || !self.far_cache.valid) return { 0, 0, 0, 0 };
+	uint texels = self.far_created > 0 ? self.far_created : self.far_size;
+	if (texels == 0) return { 0, 0, 0, 0 };
+	float inv = 1.0f / (float)texels;
+	float normal_offset = (self.far_cache.extent * inv) * SHADOW_NORMAL_OFFSET_TEXELS;
+	return { inv, self.bias, normal_offset, self.intensity };
 }
 
 <*

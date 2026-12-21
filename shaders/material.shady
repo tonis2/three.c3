@@ -1246,7 +1246,7 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 	// map may have tilted. All three use the *geometric* normal, the one before
 	// the normal map, exactly as `mesh.slang` does.
 	if (MATERIAL_BAKE || MATERIAL_LIGHTMAP_BAKE) s.shadow = shadow_factor(s.position, geometric);
-	else s.shadow = shadow_factor_clip(input.sun_shadow, geometric);
+	else s.shadow = shadow_factor_sun(input.sun_shadow, s.position, geometric);
 	// The relief shading itself, toward the sun only: light zero is the one
 	// `s.shadow` is the visibility of.
 	if (MATERIAL_BUILT_IN && SURFACE_RELIEF && relief && relief_has_basis && draw.relief.z > 0.0 && push.frame[0].lighting.y > 0.0)

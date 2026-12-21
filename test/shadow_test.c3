@@ -3775,3 +3775,123 @@ fn void pan_debounce_switches_to_full_while_static_group_moves_then_recaches() @
 			renderer.pass.shadows.static_draws);
 	};
 }
+
+<*
+ The optional whole-scene far sun cascade (`three.light.shadow.far`) keeps
+ distant objects shadowed outside the near focus box, caches its static map
+ independently while the near focus moves, and round-trips through JS cleanly.
+*>
+fn void far_sun_cascade_shadows_distant_objects_and_keeps_static_cache() @test
+{
+	@with_js(; three::JsRuntime* run, three::Renderer* renderer)
+	{
+		three::RunResult built = run.run(`
+			const scene = new three.Scene(); three.scene = scene;
+			const ground = new three.Mesh(new three.PlaneGeometry(120, 120),
+				new three.MeshLambertMaterial({ color: 0xb0b0b0, castShadow: false }));
+			ground.rotation.x = -Math.PI / 2;
+			ground.static = true;
+			scene.add(ground);
+
+			// Near tower at origin and far tower 35 m away (outside radius=8 near box).
+			const towerGeo = new three.BoxGeometry(4, 10, 4);
+			const mat = new three.MeshLambertMaterial({ color: 0xc0c0c0 });
+			const nearTower = new three.Mesh(towerGeo, mat);
+			nearTower.position.set(0, 5, 0);
+			nearTower.static = true;
+			scene.add(nearTower);
+
+			const farTower = new three.Mesh(towerGeo, mat);
+			farTower.position.set(35, 5, 0);
+			farTower.static = true;
+			scene.add(farTower);
+
+			// Light from +X/+Y casts shadow toward -X (onto x = 28..33 beside farTower).
+			three.light.set([0.7, 0.7, 0.0], 0.1);
+			three.light.shadow = {
+				enabled: true,
+				size: 512,
+				focus: { center: [0, 0, 0], radius: 8, stable: true },
+				far: false,
+			};
+			// Look straight down at the ground next to farTower where its shadow lands.
+			three.camera.lookAt(30, 0, 0);
+			three.camera.orbit(0, 65, 14);
+		`);
+		defer built.free();
+		test::@check(built.ok, "far cascade scene built: %s", built.error);
+
+		// Without `far`, farTower is outside the radius-8 focus box at origin -> unshadowed.
+		image::Image without_far = renderer.capture()!!;
+		defer without_far.free();
+
+		// Enable whole-scene far cascade and verify JS round-trip.
+		three::RunResult enabled = run.run(`
+			three.light.shadow.far = { size: 512, blend: 0.15, minCasterTexels: 1.5 };
+			const f = three.light.shadow.far;
+			return [f.size, Math.round(f.blend * 100), f.minCasterTexels, three.light.shadow.focus.stable].join(',');
+		`);
+		defer enabled.free();
+		test::@check(enabled.ok && enabled.value == `"512,15,1.5,true"`,
+			"far shadow settings round-tripped: %s (%s)", enabled.value, enabled.error);
+
+		image::Image with_far = renderer.capture()!!;
+		defer with_far.free();
+
+		test::@check(renderer.pass.shadows.far_live, "far sun cascade is live");
+		uint darkened = 0;
+		for (uint y = 0; y < with_far.height; y++)
+		{
+			for (uint x = 0; x < with_far.width; x++)
+			{
+				if (luma_at(&without_far, x, y) > luma_at(&with_far, x, y) + 25) darkened++;
+			}
+		}
+		test::@check(darkened > 250,
+			"far cascade darkened distant ground outside near box (%d pixels)", darkened);
+
+		// Small focus shift inside stable hysteresis slack rebuilds nothing at all.
+		run.run(`three.light.shadow.focus = { center: [0.4, 0, 0.2], radius: 8, stable: true };`).free();
+		renderer.capture()!!.free();
+		test::@check(renderer.pass.shadows.static_draws == 0,
+			"stable explicit focus inside slack caused 0 static draws, got %d",
+			renderer.pass.shadows.static_draws);
+
+		// A dynamic mover slightly changing Scene.bounds (like a spinning windmill blade)
+		// must not invalidate either the near or far static shadow cache.
+		run.run(`
+			globalThis.blade = new three.Mesh(new three.BoxGeometry(0.5, 4, 0.5), new three.MeshLambertMaterial());
+			globalThis.blade.position.set(35, 11.5, 0);
+			three.scene.add(globalThis.blade);
+		`).free();
+		renderer.capture()!!.free();
+		run.run(`globalThis.blade.rotation.z = 0.6;`).free();
+		renderer.capture()!!.free();
+		test::@check(renderer.pass.shadows.static_draws == 0,
+			"rotating dynamic blade inside bounds slack caused 0 static draws, got %d",
+			renderer.pass.shadows.static_draws);
+
+		// Large focus shift rebuilds ONLY the near cascade (part 0); far cascade (part 1) stays static_valid.
+		uint far_at = renderer.pass.shadow_view_set.find({
+			three::shadow_identity(renderer.pass.lighting.lights[0], 0), 1, three::ShadowViewKind.DIRECTIONAL
+		});
+		test::@check(far_at != three::SHADOW_VIEW_NONE, "far cascade view slot exists");
+		run.run(`three.light.shadow.focus = { center: [12, 0, 0], radius: 8, stable: true };`).free();
+		renderer.capture()!!.free();
+		test::@check(renderer.pass.shadow_view_set.views[far_at].static_valid,
+			"far cascade stayed cached when near focus moved");
+		// Near focus at [12, 0, 0] with r=8 reaches neither tower cleanly or at most 1; far has 2 towers.
+		// Key check: static_draws is strictly less than rebuilding both cascades (2 towers in far).
+		test::@check(renderer.pass.shadows.static_draws < 2,
+			"moving near focus did not re-rasterise far cascade's 2 static towers (static_draws=%d)",
+			renderer.pass.shadows.static_draws);
+
+		// Clearing `far` disables it cleanly without dropping primary shadows.
+		three::RunResult off = run.run(`three.light.shadow.far = null; return String(three.light.shadow.far);`);
+		defer off.free();
+		test::@check(off.ok && off.value == `"null"`, "far cleared cleanly: %s", off.value);
+		renderer.capture()!!.free();
+		test::@check(renderer.pass.shadows.live && !renderer.pass.shadows.far_live,
+			"primary sun shadow stayed live after disabling far cascade");
+	};
+}

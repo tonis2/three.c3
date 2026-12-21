@@ -472,29 +472,61 @@ Object.defineProperties(light, {
 				patchHost(H.shadowGet, H.shadowSet, 5, v ? 1 : 0);
 			},
 
-			// Explicit world-space focus sphere `{ center: [x, y, z], radius }` overriding
+			// Explicit world-space focus sphere `{ center: [x, y, z], radius, stable? }` overriding
 			// `follow` and `distance`. `null` clears it back to camera/scene fitting.
 			get focus() {
-				const [cx, cy, cz, r] = H.shadowFocusGet();
-				return r > 0 ? { center: [cx, cy, cz], radius: r } : null;
+				const [cx, cy, cz, r, , stable] = H.shadowFocusGet();
+				return r > 0 ? { center: [cx, cy, cz], radius: r, stable: stable !== 0 } : null;
 			},
 			set focus(v) {
 				const [, , , , minTexels] = H.shadowFocusGet();
 				if (v == null || v === false) {
-					H.shadowFocusSet(0, 0, 0, 0, minTexels);
+					H.shadowFocusSet(0, 0, 0, 0, minTexels, 0);
 					return;
 				}
 				if (typeof v !== 'object' || !Array.isArray(v.center) || v.center.length < 3) {
-					throw new TypeError('three.light.shadow.focus wants { center: [x, y, z], radius } or null');
+					throw new TypeError('three.light.shadow.focus wants { center: [x, y, z], radius, stable? } or null');
 				}
-				H.shadowFocusSet(+v.center[0], +v.center[1], +v.center[2], +(v.radius ?? 0), minTexels);
+				H.shadowFocusSet(
+					+v.center[0], +v.center[1], +v.center[2], +(v.radius ?? 0), minTexels,
+					v.stable ? 1 : 0,
+				);
 			},
 
 			// Minimum rigid caster bounding radius in shadow texels (0 disables size culling).
 			get minCasterTexels() { return H.shadowFocusGet()[4]; },
 			set minCasterTexels(v) {
-				const [cx, cy, cz, r] = H.shadowFocusGet();
-				H.shadowFocusSet(cx, cy, cz, r, +v);
+				const [cx, cy, cz, r, , stable] = H.shadowFocusGet();
+				H.shadowFocusSet(cx, cy, cz, r, +v, stable);
+			},
+
+			// Optional whole-scene far sun cascade `{ size, blend, minCasterTexels }` (or `null` when off).
+			// Stays static-cached across camera motion while the near cascade tracks the view or focus sphere.
+			get far() {
+				const [size, blend, minCasterTexels] = H.shadowFarGet();
+				return size > 0 ? { size, blend, minCasterTexels } : null;
+			},
+			set far(v) {
+				const [curSize, curBlend, curMin] = H.shadowFarGet();
+				if (v == null || v === false) {
+					H.shadowFarSet(0, curBlend, curMin);
+					return;
+				}
+				if (v === true) {
+					H.shadowFarSet(curSize > 0 ? curSize : 2048, curBlend, curMin);
+					return;
+				}
+				if (typeof v === 'number') {
+					H.shadowFarSet(+v, curBlend, curMin);
+					return;
+				}
+				if (typeof v !== 'object') {
+					throw new TypeError('three.light.shadow.far wants true, false, null, a size, or { size, blend, minCasterTexels }');
+				}
+				const nextSize = 'size' in v ? +v.size : (curSize > 0 ? curSize : 2048);
+				const nextBlend = 'blend' in v ? +v.blend : curBlend;
+				const nextMin = 'minCasterTexels' in v ? +v.minCasterTexels : curMin;
+				H.shadowFarSet(nextSize, nextBlend, nextMin);
 			},
 
 			// Where the map actually landed last frame, read-only.
@@ -552,17 +584,38 @@ Object.defineProperties(light, {
 				('follow' in v ? (v.follow ? 1 : 0) : follow),
 			);
 			if ('focus' in v || 'minCasterTexels' in v) {
-				let [cx, cy, cz, r, minTexels] = H.shadowFocusGet();
+				let [cx, cy, cz, r, minTexels, stable] = H.shadowFocusGet();
 				if ('focus' in v) {
-					if (v.focus == null || v.focus === false) { cx = 0; cy = 0; cz = 0; r = 0; }
+					if (v.focus == null || v.focus === false) { cx = 0; cy = 0; cz = 0; r = 0; stable = 0; }
 					else if (typeof v.focus === 'object' && Array.isArray(v.focus.center) && v.focus.center.length >= 3) {
-						cx = +v.focus.center[0]; cy = +v.focus.center[1]; cz = +v.focus.center[2]; r = +(v.focus.radius ?? 0);
+						cx = +v.focus.center[0]; cy = +v.focus.center[1]; cz = +v.focus.center[2];
+						r = +(v.focus.radius ?? 0);
+						stable = v.focus.stable ? 1 : 0;
 					} else {
-						throw new TypeError('three.light.shadow.focus wants { center: [x, y, z], radius } or null');
+						throw new TypeError('three.light.shadow.focus wants { center: [x, y, z], radius, stable? } or null');
 					}
 				}
 				if ('minCasterTexels' in v) minTexels = +v.minCasterTexels;
-				H.shadowFocusSet(cx, cy, cz, r, minTexels);
+				H.shadowFocusSet(cx, cy, cz, r, minTexels, stable);
+			}
+			if ('far' in v) {
+				const f = v.far;
+				const [curSize, curBlend, curMin] = H.shadowFarGet();
+				if (f == null || f === false) {
+					H.shadowFarSet(0, curBlend, curMin);
+				} else if (f === true) {
+					H.shadowFarSet(curSize > 0 ? curSize : 2048, curBlend, curMin);
+				} else if (typeof f === 'number') {
+					H.shadowFarSet(+f, curBlend, curMin);
+				} else if (typeof f === 'object') {
+					H.shadowFarSet(
+						'size' in f ? +f.size : (curSize > 0 ? curSize : 2048),
+						'blend' in f ? +f.blend : curBlend,
+						'minCasterTexels' in f ? +f.minCasterTexels : curMin,
+					);
+				} else {
+					throw new TypeError('three.light.shadow.far wants true, false, null, a size, or { size, blend, minCasterTexels }');
+				}
 			}
 		},
 	},

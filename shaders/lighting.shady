@@ -70,12 +70,24 @@ const bool SURFACE_MATERIAL_ANIM    @spec(122) = true;
 // and keeps the specular live; a receiver with no tile shades it in real time
 // as though it were never baked.
 const uint LIGHT_BAKED = 0x40000u;
+const uint SUN_SHADOW_FAR = 0x80000u;
 
 // Whether this light's direct diffuse may be in a receiver's lightmap. A
 // receiver without a tile shades it in real time as though it were never baked.
 fn bool light_is_baked(Light light)
 {
 	return (light.meta.w & LIGHT_BAKED) != 0u;
+}
+
+fn bool sun_has_far()
+{
+	return (push.frame[0].sun.meta.w & SUN_SHADOW_FAR) != 0u
+		&& push.frame[0].sun.meta.y != 0xffffffffu;
+}
+
+fn float sun_far_blend()
+{
+	return float((push.frame[0].sun.meta.w >> 20u) & 0xffu) * (1.0 / 255.0);
 }
 
 // The shadow atlas through a depth-compare sampler, and the same image through
@@ -296,11 +308,51 @@ fn ShadowGpuView frame_sun_shadow()
 	return view;
 }
 
+// Minimum normalized distance inside the view's [0, 1] tile after applying the
+// same receiver normal offset as `shadow_view_lookup_clip`, or negative outside.
+fn float shadow_view_edge_margin(ShadowGpuView view, float4 clip, float3 normal)
+{
+	if (view.params.w <= 0.0 || clip.w <= 0.0) return -1.0;
+	if (view.params.z > 0.0)
+	{
+		float4x4 vp = view.view_projection;
+		clip += view.params.z * (vp[0] * normal.x + vp[1] * normal.y + vp[2] * normal.z);
+		if (clip.w <= 0.0) return -1.0;
+	}
+	float3 ndc = clip.xyz / clip.w;
+	if (ndc.z < 0.0 || ndc.z > 1.0) return -1.0;
+	float2 local = float2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
+	return min(min(local.x, 1.0 - local.x), min(local.y, 1.0 - local.y));
+}
+
+// The sun's shadow from a pre-projected near clip coordinate, seamlessly
+// falling back to the whole-scene far cascade when enabled.
+fn float shadow_factor_sun(float4 sun_clip, float3 position, float3 normal)
+{
+	if (!SURFACE_SUN_SHADOW) return 1.0;
+	ShadowGpuView near_view = frame_sun_shadow();
+	if (!sun_has_far()) return shadow_view_lookup_clip(near_view, sun_clip, normal, false);
+
+	uint far_index = push.frame[0].sun.meta.y + 1u;
+	float edge = shadow_view_edge_margin(near_view, sun_clip, normal);
+	if (edge <= 0.0) return shadow_view_factor_filtered(far_index, position, normal);
+
+	float blend = sun_far_blend();
+	if (blend <= 0.0 || edge >= blend) return shadow_view_lookup_clip(near_view, sun_clip, normal, false);
+
+	float near_lit = shadow_view_lookup_clip(near_view, sun_clip, normal, false);
+	float far_lit = shadow_view_factor_filtered(far_index, position, normal);
+	return lerp(far_lit, near_lit, smoothstep(0.0, blend, edge));
+}
+
 // The sun's shadow.
 fn float shadow_factor(float3 position, float3 normal)
 {
 	if (!SURFACE_SUN_SHADOW) return 1.0;
-	return shadow_view_lookup(frame_sun_shadow(), position, normal, false);
+	ShadowGpuView near_view = frame_sun_shadow();
+	float4x4 vp = near_view.view_projection;
+	float4 clip = vp[0] * position.x + vp[1] * position.y + vp[2] * position.z + vp[3];
+	return shadow_factor_sun(clip, position, normal);
 }
 
 // The sun's shadow from a clip-space position projected in the vertex stage.
@@ -670,8 +722,10 @@ fn float3 baked_diffuse(FrameBlock* frame, float3 normal, float3 receiver_normal
 		if (light.meta.z == LIGHT_SPOT) reach *= spot_reach(light, toward);
 		float nl = max(dot(normal, toward), 0.0);
 		if (nl * reach <= 0.0) continue;
-		sum += light.color.rgb * light.color.w * reach * nl
-			* point_shadow_factor(i, light, position, receiver_normal);
+		float vis = (i == 0u && light.meta.z == LIGHT_DIRECTIONAL)
+			? shadow_factor(position, receiver_normal)
+			: point_shadow_factor(i, light, position, receiver_normal);
+		sum += light.color.rgb * light.color.w * reach * nl * vis;
 	}
 	return sum;
 }
@@ -691,8 +745,8 @@ fn float3 baked_dynamic_delta(FrameBlock* frame, float3 normal, float3 receiver_
 		Light light = frame[0].lights[i];
 		if (!light_is_baked(light) || light.meta.y == 0xffffffffu) continue;
 
-		// A point light's six cube faces are six views.
-		uint parts = light.meta.z == LIGHT_POINT ? 6u : 1u;
+		// A point light's six cube faces are six views; a cascaded sun has two.
+		uint parts = (i == 0u && sun_has_far()) ? 2u : (light.meta.z == LIGHT_POINT ? 6u : 1u);
 		bool inside = false;
 		for (uint part = 0u; part < parts && !inside; part++)
 		{

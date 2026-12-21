@@ -3221,6 +3221,14 @@ write one at a time.
   times the camera's own orbit distance, derived every frame.
 - `follow` — whether the map is fitted around what the camera can see, or around the whole scene. True by
   default, and true is what makes shadows sharp.
+- `focus` — explicit world-space focus sphere `{ center: [x, y, z], radius, stable? }` overriding `follow` and
+  `distance`, or `null` to clear it. Set `stable: true` to keep `SHADOW_FIT_SLACK` hysteresis while moving the
+  focus center with a walking player.
+- `minCasterTexels` — minimum rigid caster bounding radius in shadow texels (0 disables size culling).
+- `far` — optional whole-scene far sun cascade, `null`/`false` (off) by default. Pass `true`, a tile size
+  (e.g. `2048`), or `{ size, blend, minCasterTexels }`. The far cascade is fitted to the whole scene and stays
+  static-cached across camera motion while the near cascade tracks the player or view, seamlessly blending across
+  the near tile's edge (`blend`, `0..0.45`, default `0.12`).
 
 `distance` is the sharpness knob and it beats `size`: the map covers a square this wide, so halving it is worth
 quadrupling `size` and costs nothing. Try roughly the distance shadows are worth having, and watch for the line

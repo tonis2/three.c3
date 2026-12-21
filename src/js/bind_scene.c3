@@ -233,6 +233,8 @@ fn void? JsRuntime.bind_scene_verbs(&self, js::Value host)
 	self.js.@bind(host, "shadowSet", &js_shadow_set, self)!;
 	self.js.@bind(host, "shadowFocusGet", &js_shadow_focus_get, self)!;
 	self.js.@bind(host, "shadowFocusSet", &js_shadow_focus_set, self)!;
+	self.js.@bind(host, "shadowFarGet", &js_shadow_far_get, self)!;
+	self.js.@bind(host, "shadowFarSet", &js_shadow_far_set, self)!;
 	self.js.@bind(host, "pointShadowGet", &js_point_shadow_get, self)!;
 	self.js.@bind(host, "pointShadowSet", &js_point_shadow_set, self)!;
 	self.js.@bind(host, "shadowBudgetGet", &js_shadow_budget_get, self)!;
@@ -2975,8 +2977,8 @@ fn js::Value? js_shadow_get(JsRuntime* self)
 }
 
 <*
- `shadowFocusGet()` — explicit sun shadow focus sphere and size cull threshold as
- `[cx, cy, cz, radius, minCasterTexels]`.
+ `shadowFocusGet()` — explicit sun shadow focus sphere, size cull threshold, and
+ hysteresis flag as `[cx, cy, cz, radius, minCasterTexels, stable]`.
 
  @return? js::THREW
 *>
@@ -2986,19 +2988,52 @@ fn js::Value? js_shadow_focus_get(JsRuntime* self)
 	return self.js.numbers({
 		(double)shadows.focus_center.x, (double)shadows.focus_center.y, (double)shadows.focus_center.z,
 		(double)shadows.focus_radius, (double)shadows.min_caster_texels,
+		shadows.focus_stable ? 1.0 : 0.0,
 	});
 }
 
 <*
- `shadowFocusSet(cx, cy, cz, radius, minCasterTexels)` — sets explicit sun shadow
- focus sphere (radius <= 0 clears it) and minimum rigid caster radius in texels.
+ `shadowFocusSet(cx, cy, cz, radius, minCasterTexels, stable)` — sets explicit sun shadow
+ focus sphere (radius <= 0 clears it), minimum rigid caster radius in texels, and hysteresis.
 *>
-fn void js_shadow_focus_set(JsRuntime* self, float cx, float cy, float cz, float radius, float min_texels)
+fn void js_shadow_focus_set(JsRuntime* self, float cx, float cy, float cz, float radius, float min_texels,
+	float stable)
 {
 	ShadowSettings settings = self.pass.shadows.settings;
 	settings.focus_center = { cx, cy, cz };
 	settings.focus_radius = radius > 0.0f && math::is_finite(radius) ? radius : 0.0f;
 	settings.min_caster_texels = min_texels > 0.0f && math::is_finite(min_texels) ? min_texels : 0.0f;
+	settings.focus_stable = stable != 0.0f;
+	self.set_shadow(settings);
+}
+
+<*
+ `shadowFarGet()` — optional whole-scene far sun cascade as `[size, blend, minCasterTexels]`.
+
+ @return? js::THREW
+*>
+fn js::Value? js_shadow_far_get(JsRuntime* self)
+{
+	ShadowMap* shadows = &self.pass.shadows;
+	return self.js.numbers({
+		(double)shadows.far_size, (double)shadows.far_blend, (double)shadows.far_min_caster_texels,
+	});
+}
+
+<*
+ `shadowFarSet(size, blend, minCasterTexels)` — configures the optional whole-scene
+ far sun cascade (`size <= 0` disables it).
+*>
+fn void js_shadow_far_set(JsRuntime* self, float size, float blend, float min_texels)
+{
+	ShadowSettings settings = self.pass.shadows.settings;
+	settings.far_size = size > 0.0f && math::is_finite(size)
+		? shadow_tile_size(size, SHADOW_MAX_SIZE)
+		: 0;
+	settings.far_blend = math::is_finite(blend)
+		? math::clamp(blend, 0.0f, SHADOW_MAX_FAR_BLEND)
+		: SHADOW_DEFAULT_FAR_BLEND;
+	settings.far_min_caster_texels = min_texels > 0.0f && math::is_finite(min_texels) ? min_texels : 0.0f;
 	self.set_shadow(settings);
 }
 

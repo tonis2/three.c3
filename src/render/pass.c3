@@ -2960,6 +2960,13 @@ fn FrameSun MeshPass.frame_sun(&self)
 	sun.plane_x = view.plane_x;
 	sun.plane_y = view.plane_y;
 	sun.plane_z = view.plane_z;
+	if (self.shadows.far_live && light.meta[1] + 1 < self.shadow_manager.packed_count
+		&& self.shadow_manager.packed[light.meta[1] + 1].params[3] > 0.0f)
+	{
+		float blend = math::clamp(self.shadows.far_blend, 0.0f, SHADOW_MAX_FAR_BLEND);
+		uint blend_u8 = (uint)math::round(blend * 255.0f);
+		sun.meta[3] |= SUN_SHADOW_FAR | ((blend_u8 & 0xffu) << SUN_SHADOW_FAR_BLEND_SHIFT);
+	}
 	return sun;
 }
 

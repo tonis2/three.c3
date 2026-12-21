@@ -32,9 +32,11 @@ struct ShadowManager
 	usz update_texels;
 	uint deferred;
 	uint request_sun;
+	uint request_far;
 	uint request_local;
 	uint request_views;
 	uint resolved_sun;
+	uint resolved_far;
 	uint resolved_local;
 	usz request_texels;
 	usz request_bytes;
@@ -245,6 +247,7 @@ fn float MeshPass.shadow_importance(&self, uint index)
 fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 {
 	self.shadows.live = false;
+	self.shadows.far_live = false;
 	self.point_shadows.live = false;
 	ShadowViewSet* entries = &self.shadow_view_set;
 	ShadowManager* manager = &self.shadow_manager;
@@ -252,6 +255,7 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 	if (entries.budget.max_views == 0) entries.budget = DEFAULT_SHADOW_BUDGET;
 	self.evaluate_shadow_policy();
 	uint sun_size = self.shadows.enabled ? self.shadows.size : 0;
+	uint far_size = (sun_size > 0 && self.shadows.far_size > 0) ? self.shadows.far_size : 0;
 	// The cap every resident local tile is clamped to: the largest one asked for.
 	uint local_size = 0;
 	for (uint i = 1; i < self.lighting.count; i++)
@@ -261,6 +265,19 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 	uint view_limit = math::min(entries.budget.max_views, SHADOW_MAX_VIEWS);
 	uint views = sun_size > 0 && view_limit > 0 ? 1 : 0;
 	usz texels = views > 0 ? (usz)sun_size * sun_size : 0;
+	if (far_size > 0)
+	{
+		usz far_texels = (usz)far_size * far_size;
+		if (views + 1 <= view_limit && texels + far_texels <= entries.budget.max_texels)
+		{
+			views++;
+			texels += far_texels;
+		}
+		else
+		{
+			far_size = 0;
+		}
+	}
 	usz local_texels = 0;
 	for (uint i = 1; i < self.lighting.count && local_size > 0; i++)
 	{
@@ -276,9 +293,11 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 	}
 	if (views == 0) return;
 	uint requested_sun = sun_size;
+	uint requested_far = far_size;
 	uint requested_local = local_size;
 	bool want_static = self.scene.static_nodes > 0;
 	bool reuse = manager.atlas.live.image != null && manager.request_sun == requested_sun
+		&& manager.request_far == requested_far
 		&& manager.request_local == requested_local && manager.request_views == views
 		&& manager.request_local_texels == local_texels
 		&& manager.request_texels == entries.budget.max_texels
@@ -288,11 +307,12 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 	if (reuse)
 	{
 		sun_size = manager.resolved_sun;
+		far_size = manager.resolved_far;
 		local_size = manager.resolved_local;
 	}
 	else
 	{
-		width = math::max(sun_size, local_size);
+		width = math::max(math::max(sun_size, far_size), local_size);
 		height = width;
 		usz bpt = manager.atlas.bytes_per_texel();
 		usz bytes_per_texel = self.scene.static_nodes > 0 ? bpt * 2 : bpt;
@@ -314,6 +334,7 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 			else if (height > SHADOW_MIN_SIZE) { height /= 2; }
 			uint edge = math::min(width, height);
 			sun_size = math::min(sun_size, edge);
+			far_size = math::min(far_size, edge);
 			local_size = math::min(local_size, edge);
 		}
 		uint old_width = manager.atlas.width;
@@ -326,10 +347,18 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 			}
 			if (width >= height && width > SHADOW_MIN_SIZE) { width /= 2; }
 			else if (height > SHADOW_MIN_SIZE) { height /= 2; }
-			sun_size = math::min(sun_size, math::min(width, height));
-			local_size = math::min(local_size, math::min(width, height));
-			uint local_views = views - (sun_size > 0 ? 1u : 0u);
-			while (sun_size > local_size && (usz)sun_size * sun_size
+			uint edge = math::min(width, height);
+			sun_size = math::min(sun_size, edge);
+			far_size = math::min(far_size, edge);
+			local_size = math::min(local_size, edge);
+			uint sun_views = (sun_size > 0 ? 1u : 0u) + (far_size > 0 ? 1u : 0u);
+			uint local_views = views > sun_views ? views - sun_views : 0;
+			while (far_size > SHADOW_MIN_SIZE && (usz)sun_size * sun_size + (usz)far_size * far_size
+				+ (usz)local_size * local_size * local_views > (usz)width * height)
+			{
+				far_size /= 2;
+			}
+			while (sun_size > local_size && (usz)sun_size * sun_size + (usz)far_size * far_size
 				+ (usz)local_size * local_size * local_views > (usz)width * height)
 			{
 				sun_size /= 2;
@@ -345,6 +374,7 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 			}
 		}
 		manager.request_sun = requested_sun;
+		manager.request_far = requested_far;
 		manager.request_local = requested_local;
 		manager.request_views = views;
 		manager.request_local_texels = local_texels;
@@ -352,6 +382,7 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 		manager.request_bytes = entries.budget.max_bytes;
 		manager.request_static = want_static;
 		manager.resolved_sun = sun_size;
+		manager.resolved_far = far_size;
 		manager.resolved_local = local_size;
 		manager.atlas_generation = manager.atlas.generation;
 	}
@@ -368,8 +399,10 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 	self.shadows.format = manager.atlas.format;
 	self.shadows.build_pipeline(gpu)!;
 	self.shadows.created = sun_size;
+	self.shadows.far_created = far_size;
 	self.point_shadows.created = local_size;
-	self.point_shadows.live = local_size > 0 && views > (sun_size > 0 ? 1u : 0u);
+	uint sun_views = (sun_size > 0 ? 1u : 0u) + (far_size > 0 ? 1u : 0u);
+	self.point_shadows.live = local_size > 0 && views > sun_views;
 	if (sun_size == 0) return;
 	collision::Aabb3 bounds = self.scene.bounds(&self.assets);
 	collision::Aabb3 focus;
@@ -391,9 +424,16 @@ fn void? MeshPass.prepare_shadow_manager(&self, Gpu* gpu, float aspect)
 		focus = { .min = center - reach, .max = center + reach };
 		focus_radius = seen.radius;
 	}
+	bool stable_near = self.scene.static_nodes > 0 && (!explicit_focus || self.shadows.focus_stable);
 	self.shadows.fit(self.lighting.lights[0].direction, bounds, focus,
-		stable: self.scene.static_nodes > 0 && !explicit_focus, focus_radius: focus_radius);
+		stable: stable_near, focus_radius: focus_radius);
 	self.shadows.live = true;
+	if (far_size > 0)
+	{
+		self.shadows.fit_far_cascade(self.lighting.lights[0].direction, bounds,
+			stable: self.scene.static_nodes > 0);
+		self.shadows.far_live = true;
+	}
 }
 
 fn bool shadow_tiles_overlap(ShadowTile a, ShadowTile b) => a.x < b.x + b.size
@@ -429,7 +469,7 @@ fn Matrix4f MeshPass.shadow_projection(&self, Light light, uint index, uint part
 {
 	ShadowViewKind kind = shadow_kind(light);
 	if (kind == ShadowViewKind.POINT) return point_shadow_matrix(light, part);
-	if (index == 0) return self.shadows.light_view_projection;
+	if (index == 0) return part == 1 ? self.shadows.far_projection() : self.shadows.light_view_projection;
 	if (kind == ShadowViewKind.DIRECTIONAL)
 	{
 		ShadowMap fit = self.shadows;
@@ -673,16 +713,33 @@ fn ulong? MeshPass.write_shadow_manager(&self, Gpu* gpu, uint slot)
 		light.meta[1] = SHADOW_VIEW_NONE;
 		uint size = i == 0 ? (self.shadows.live ? self.shadows.created : 0) : self.local_shadow_tile(i);
 		if (size == 0) continue;
-		uint parts = shadow_view_parts(shadow_kind(*light));
+		uint parts = i == 0 ? (self.shadows.far_live ? 2u : 1u) : shadow_view_parts(shadow_kind(*light));
+		if (i == 0 && parts == 2 && parts_used + 2 > entries.budget.max_views)
+		{
+			self.shadows.far_live = false;
+			parts = 1;
+		}
 		if (parts_used + parts > entries.budget.max_views) { manager.rejected++; continue; }
 		selected_size[selected_count] = size;
 		selected[selected_count++] = i; parts_used += parts;
-		entries.want_light(shadow_identity(*light, i), shadow_kind(*light));
+		entries.want_light(shadow_identity(*light, i), shadow_kind(*light), parts);
 	}
 	usz bpt = manager.atlas.bytes_per_texel();
 	for (uint s = 0; s < selected_count; s++)
 	{
 		uint i = selected[s]; Light light = self.lighting.lights[i];
+		if (i == 0)
+		{
+			uint near_at = entries.admit({ shadow_identity(light, 0), 0, shadow_kind(light) },
+				selected_size[s], bytes_per_texel: bpt);
+			if (near_at != SHADOW_VIEW_NONE && self.shadows.far_live)
+			{
+				uint far_at = entries.admit({ shadow_identity(light, 0), 1, shadow_kind(light) },
+					self.shadows.far_created, bytes_per_texel: bpt);
+				if (far_at == SHADOW_VIEW_NONE) self.shadows.far_live = false;
+			}
+			continue;
+		}
 		entries.admit_light(shadow_identity(light, i), shadow_kind(light), selected_size[s],
 			bytes_per_texel: bpt);
 	}
@@ -701,26 +758,51 @@ fn ulong? MeshPass.write_shadow_manager(&self, Gpu* gpu, uint slot)
 	{
 		uint i = selected[s]; Light* light = &self.lighting.lights[i];
 		ShadowViewKind kind = shadow_kind(*light);
-		uint parts = shadow_view_parts(kind);
+		uint parts = i == 0 ? (self.shadows.far_live ? 2u : 1u) : shadow_view_parts(kind);
 		uint first = count;
 		bool placed = true;
 		for (uint part = 0; part < parts; part++)
 		{
 			uint at = entries.find({ shadow_identity(*light, i), part, kind });
 			if (at == SHADOW_VIEW_NONE || !entries.views[at].live || !self.place_shadow_tile(at))
-			{ placed = false; break; }
+			{
+				if (i == 0 && part == 1)
+				{
+					// Keep the near sun shadow even if the far cascade cannot fit in the atlas.
+					self.shadows.far_live = false;
+					if (at != SHADOW_VIEW_NONE)
+					{
+						entries.views[at].live = false;
+						entries.views[at].static_valid = false;
+						entries.views[at].live_valid = false;
+						manager.tiles[at] = { };
+					}
+					break;
+				}
+				placed = false; break;
+			}
 			ShadowView* view = &entries.views[at];
 			view.view_projection = self.shadow_projection(*light, i, part);
 			uint signature = 2166136261u;
 			for (uint k = 0; k < 16; k++) signature = (signature ^ bitcast(view.view_projection.m[k], uint)) * 16777619u;
-			if (i == 0) signature = (signature ^ bitcast(self.shadows.min_caster_texels, uint)) * 16777619u;
+			if (i == 0)
+			{
+				float min_tex = part == 1 ? self.shadows.far_min_caster_texels : self.shadows.min_caster_texels;
+				signature = (signature ^ bitcast(min_tex, uint)) * 16777619u;
+			}
 			view.invalidate(signature, self.scene.static_revision);
 			ShadowTile tile = manager.tiles[at];
 			view.atlas = { (float)tile.size / manager.atlas.width, (float)tile.size / manager.atlas.height,
 				(float)tile.x / manager.atlas.width, (float)tile.y / manager.atlas.height };
-			view.params = i == 0 ? self.shadows.params() : (float[4]){
-				1.0f / tile.size, self.point_shadows.bias, -LOCAL_SHADOW_NORMAL_OFFSET_TEXELS,
-				self.point_shadows.intensity };
+			if (i == 0)
+			{
+				view.params = part == 1 ? self.shadows.far_params() : self.shadows.params();
+			}
+			else
+			{
+				view.params = { 1.0f / tile.size, self.point_shadows.bias,
+					-LOCAL_SHADOW_NORMAL_OFFSET_TEXELS, self.point_shadows.intensity };
+			}
 			manager.light_indices[at] = i; manager.gpu_indices[at] = count;
 			packed[count++] = shadow_gpu_view(view.view_projection, view.atlas, view.params);
 		}
@@ -800,12 +882,12 @@ fn void MeshPass.plan_shadow_manager(&self, Gpu* gpu)
 		if (catch self.shadows.build_cutout_pipeline(gpu)) self.shadows.cutout_refused = true;
 	}
 	bool static_churning = false;
-	if (statics > 0 && !changing && movers > 0)
+	if (statics > 0 && !changing && movers > 0 && !self.shadows.far_live)
 	{
 		uint sun_sig = 0;
 		for (uint at = 0; at < entries.count; at++)
 		{
-			if (entries.views[at].live && manager.light_indices[at] == 0)
+			if (entries.views[at].live && manager.light_indices[at] == 0 && entries.views[at].key.part == 0)
 			{
 				sun_sig = entries.views[at].signature;
 				break;
@@ -964,8 +1046,15 @@ fn void MeshPass.record_shadow_manager(&self, vk::CommandBuffer cmd)
 			manager.atlas.begin_tile(cmd, manager.tiles[at], true);
 			uint i = manager.light_indices[at];
 			Light* light = &self.lighting.lights[i];
-			float min_world = (i == 0 && self.shadows.min_caster_texels > 0.0f && self.shadows.created > 0)
-				? (self.shadows.fit_extent / (float)self.shadows.created) * self.shadows.min_caster_texels : 0.0f;
+			float min_world = 0.0f;
+			if (i == 0)
+			{
+				bool is_far = view.key.part == 1;
+				float min_tex = is_far ? self.shadows.far_min_caster_texels : self.shadows.min_caster_texels;
+				uint tile_res = is_far ? self.shadows.far_created : self.shadows.created;
+				float extent = is_far ? self.shadows.far_cache.extent : self.shadows.fit_extent;
+				if (min_tex > 0.0f && tile_res > 0) min_world = (extent / (float)tile_res) * min_tex;
+			}
 			uint draws = self.record_casters(cmd, CASTERS_STATIC, view.view_projection,
 				shadow_kind(*light) == ShadowViewKind.POINT ? light : null, view.key.part,
 				cull_frustum: true, min_caster_world: min_world);
@@ -1013,8 +1102,15 @@ fn void MeshPass.record_shadow_manager(&self, vk::CommandBuffer cmd)
 		}
 		manager.atlas.begin_tile_rect(cmd, manager.tiles[at], manager.update_rects[at], manager.plan == SHADOW_PLAN_FULL);
 		uint i = manager.light_indices[at]; Light* light = &self.lighting.lights[i];
-		float min_world = (i == 0 && self.shadows.min_caster_texels > 0.0f && self.shadows.created > 0)
-			? (self.shadows.fit_extent / (float)self.shadows.created) * self.shadows.min_caster_texels : 0.0f;
+		float min_world = 0.0f;
+		if (i == 0)
+		{
+			bool is_far = view.key.part == 1;
+			float min_tex = is_far ? self.shadows.far_min_caster_texels : self.shadows.min_caster_texels;
+			uint tile_res = is_far ? self.shadows.far_created : self.shadows.created;
+			float extent = is_far ? self.shadows.far_cache.extent : self.shadows.fit_extent;
+			if (min_tex > 0.0f && tile_res > 0) min_world = (extent / (float)tile_res) * min_tex;
+		}
 		uint draws = self.record_casters(cmd, manager.plan == SHADOW_PLAN_FULL ? CASTERS_ALL : CASTERS_DYNAMIC,
 			view.view_projection, shadow_kind(*light) == ShadowViewKind.POINT ? light : null, view.key.part,
 			cull_frustum: true, min_caster_world: min_world);
