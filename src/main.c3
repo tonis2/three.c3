@@ -62,7 +62,7 @@ import vk;
 
 const int DEFAULT_MCP_PORT = 8808;
 
-excuse BAD_ARGUMENT, MISSING_VALUE;
+excuse MISSING_VALUE;
 
 fn Options? parse_args(String[] args)
 {
