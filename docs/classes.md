@@ -1583,8 +1583,8 @@ what the synchronous path costs. They reject if the asset is unloaded before the
 - `meshAtAsync(index)`
 - `node(name, { skeleton, skinning, materials, physics, nth })` — `nth` picks the nth same-named node, counting from 0, for a file that repeats a name
 - `nodeAsync(name, { skeleton, skinning, materials, physics })`
-- `instantiate(name?, { skeleton, skinning, materials, lights, camera, physics })`
-- `instantiateAsync(name?, { skeleton, skinning, materials, lights, camera, physics })`
+- `instantiate(name?, { skeleton, skinning, materials, lights, camera, physics, parallax })` — `name` may be omitted to pass options as the first argument (`instantiate({ materials: true })`)
+- `instantiateAsync(name?, { skeleton, skinning, materials, lights, camera, physics, parallax })` — same arguments as `instantiate`
 - `toJSON()`
 
 ## Level

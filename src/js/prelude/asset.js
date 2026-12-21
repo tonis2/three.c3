@@ -1158,6 +1158,15 @@ export class Asset {
 	// instance, and it pays for itself only when the same character is drawn more
 	// than once a frame. Not a switch to flip on a crowd.
 	instantiate(name, options = undefined) {
+		if (typeof name === 'object' && name !== null && !Array.isArray(name) && options === undefined) {
+			options = name;
+			name = undefined;
+		} else if (name !== undefined && typeof name !== 'string') {
+			const got = Array.isArray(name) ? 'array' : name === null ? 'null' : typeof name;
+			throw new TypeError(
+				`asset.instantiate() expects instantiate(name, options) or instantiate(options) — got ${got} as name`
+			);
+		}
 		const opt = this._instanceOptions(options);
 		const rows = this._rows(opt.skeleton, opt.physics);
 		// A Group, as the docs have always said — `instanceof three.Group` holds and

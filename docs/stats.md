@@ -79,7 +79,8 @@
 - `occlusionBytes` — The ambient-occlusion depth and occlusion images' actual Vulkan allocations,
   both at half the render size. Zero until `three.light.occlusion` first runs, then remains
   allocated across off/on toggles and follows the render target's extent.
-- `materials` — Materials built and not yet collected; the two built-in ones are not counted. A
+- `materials` — Materials built and not yet collected, including deduplicated non-default glTF
+  materials imported via `{ materials: true }`; the two built-in ones are not counted. A
   material holds a compiled pipeline until `material.dispose()`, so a script that builds one per run
   and drops the handle grows this forever — the host says so past 64. It falls when the material is
   collected, which is after both the dispose and the last mesh naming it, so disposing while

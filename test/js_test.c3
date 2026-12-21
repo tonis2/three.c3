@@ -7371,6 +7371,90 @@ fn void instantiating_asynchronously_leaves_nothing_to_upload() @test
 }
 
 <*
+ Passing an options object as the first argument to `instantiate` /
+ `instantiateAsync` defaults `root.name` to the file basename and applies
+ the options — including `{ materials: true }`, whose imported materials
+ count in `scene.stats().materials`. Invalid `name` values throw `TypeError`.
+*>
+fn void instantiate_accepts_options_as_first_argument() @test
+{
+	@with_gpu_js(; three::JsRuntime* run)
+	{
+		three::RunResult result = run.run(`
+			const asset = three.load("test/fixtures/layered.glb");
+			const scene = new three.Scene();
+			const baseMaterials = scene.stats().materials;
+
+			const oneArg = asset.instantiate({ materials: true });
+			const asyncOneArg = await asset.instantiateAsync({ materials: true });
+			const named = asset.instantiate("custom", { materials: true });
+			const undefName = asset.instantiate(undefined, { materials: true });
+			scene.add(oneArg);
+			const afterMaterials = scene.stats().materials;
+
+			const hasMaterial = (root) => {
+				let found = false;
+				root.traverse((o) => { if (o.material) found = true; });
+				return found;
+			};
+			const rejects = async (fn) => {
+				try { await fn(); return false; } catch (e) { return e instanceof TypeError; }
+			};
+
+			return {
+				oneArgName: oneArg.name,
+				asyncOneArgName: asyncOneArg.name,
+				namedName: named.name,
+				undefName: undefName.name,
+				oneArgHasMat: hasMaterial(oneArg),
+				asyncHasMat: hasMaterial(asyncOneArg),
+				namedHasMat: hasMaterial(named),
+				undefHasMat: hasMaterial(undefName),
+				baseMaterials,
+				afterMaterials,
+				badNull: await rejects(() => asset.instantiate(null)),
+				badNum: await rejects(() => asset.instantiate(123)),
+				badArray: await rejects(() => asset.instantiate(["a"])),
+				badTwoObj: await rejects(() => asset.instantiate({ materials: true }, { lights: true })),
+				badAsync: await rejects(() => asset.instantiateAsync(123)),
+			};
+		`);
+		defer result.free();
+		test::@check(result.ok, "the script succeeded: %s", result.error);
+		test::@check(result.value.contains(`"oneArgName":"layered.glb"`),
+			"instantiate(options) uses file basename: %s", result.value);
+		test::@check(result.value.contains(`"asyncOneArgName":"layered.glb"`),
+			"instantiateAsync(options) uses file basename: %s", result.value);
+		test::@check(result.value.contains(`"namedName":"custom"`),
+			"instantiate(name, options) keeps explicit name: %s", result.value);
+		test::@check(result.value.contains(`"undefName":"layered.glb"`),
+			"instantiate(undefined, options) uses file basename: %s", result.value);
+		test::@check(
+			result.value.contains(`"oneArgHasMat":true`)
+				&& result.value.contains(`"asyncHasMat":true`)
+				&& result.value.contains(`"namedHasMat":true`)
+				&& result.value.contains(`"undefHasMat":true`),
+			"all valid forms import materials: %s",
+			result.value
+		);
+		test::@check(
+			result.value.contains(`"baseMaterials":0`) && !result.value.contains(`"afterMaterials":0`),
+			"scene.stats().materials counts imported glTF materials: %s",
+			result.value
+		);
+		test::@check(
+			result.value.contains(`"badNull":true`)
+				&& result.value.contains(`"badNum":true`)
+				&& result.value.contains(`"badArray":true`)
+				&& result.value.contains(`"badTwoObj":true`)
+				&& result.value.contains(`"badAsync":true`),
+			"invalid name arguments throw TypeError: %s",
+			result.value
+		);
+	};
+}
+
+<*
  An asset unloaded out from under a queued upload rejects rather than hangs.
 
  The one thing that can happen between the ask and the answer, and the failure
