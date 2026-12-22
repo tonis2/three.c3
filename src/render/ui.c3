@@ -1164,8 +1164,14 @@ struct UiLayer
 	//
 	// The one contract it bends is `three.ui.draw`: those coordinates are the
 	// interface's, so a HUD positioned from `three.input.pointer` divides by
-	// this. `set_scale` is the only writer, and it re-lays the tree out.
+	// this. `apply_scale` is the only writer, and it re-lays the tree out.
 	float scale;
+	// User zoom multiplier (0 means 1.0) and display backing scale (0 means 1.0).
+	float user_scale;
+	float window_scale;
+	// When true, the layer stays allocated and mounted but is skipped during
+	// drawing and input hit-testing.
+	bool hidden;
 
 	// The target's extent in pixels, as `ensure` and `resize` last saw it. Kept
 	// because `set_scale` has to re-size the Ui and is not handed a target.
@@ -1208,13 +1214,47 @@ struct UiLayer
 	cui::Clipboard clipboard;
 }
 
+const float UI_SCALE_MIN = 0.25f;
+const float UI_SCALE_MAX = 4.0f;
+
 <*
- Whether there is an interface at all.
+ Whether there is an interface to draw.
 
  The one question `record_scene` asks. False costs nothing: no upload, no
  rendering, no draw.
 *>
-fn bool UiLayer.active(&self) => self.ui != null;
+fn bool UiLayer.active(&self) => self.ui != null && !self.hidden;
+
+<*
+ Whether the interface overlay is shown when a `Ui` exists.
+
+ @return "True unless hidden with set_visible(false)"
+*>
+fn bool UiLayer.visible(&self) => !self.hidden;
+
+<*
+ Shows or hides the interface without destroying or unmounting the widget tree.
+
+ Hiding clears pointer and keyboard capture so a hidden overlay stops taking
+ input; showing requests a redraw so the tree appears on the next frame.
+
+ @param visible : "True to show the overlay, false to hide it"
+*>
+fn void UiLayer.set_visible(&self, bool visible)
+{
+	if (self.hidden == !visible) return;
+	self.hidden = !visible;
+	if (self.hidden)
+	{
+		self.wants_pointer = false;
+		self.wants_keys = false;
+		self.taken = { };
+	}
+	else if (self.ui != null)
+	{
+		self.ui.request_frame();
+	}
+}
 
 <*
  Brings the layer up, once.
@@ -1339,6 +1379,46 @@ fn Vec2 UiLayer.points(&self, Vec2 pixels)
 	return self.scale > 0 ? pixels / self.scale : pixels;
 }
 
+fn void UiLayer.apply_scale(&self)
+{
+	float user = self.user_scale > 0.0f ? self.user_scale : 1.0f;
+	float win = self.window_scale > 0.0f ? self.window_scale : 1.0f;
+	float wanted = math::clamp(user * win, UI_SCALE_MIN, UI_SCALE_MAX);
+	if (wanted == self.scale) return;
+	self.scale = wanted;
+	if (self.ui == null) return;
+	self.ui.resize(self.points(self.extent));
+}
+
+<*
+ Sets the user zoom multiplier, combined with the display backing scale from
+ `set_window_scale` and clamped to `[UI_SCALE_MIN, UI_SCALE_MAX]`.
+
+ @param scale : "User UI scale multiplier"
+*>
+fn void UiLayer.set_user_scale(&self, float scale)
+{
+	float wanted = math::clamp(scale, UI_SCALE_MIN, UI_SCALE_MAX);
+	self.user_scale = wanted;
+	self.apply_scale();
+}
+
+<*
+ Sets the display backing scale reported by the window.
+
+ Values that are zero, negative or NaN are ignored so a window that has not
+ reported its scale yet leaves the current scale untouched.
+
+ @param scale : "Display pixels per logical window point"
+*>
+fn void UiLayer.set_window_scale(&self, float scale)
+{
+	if (!(scale > 0.0f)) return;
+	if (scale == self.window_scale) return;
+	self.window_scale = scale;
+	self.apply_scale();
+}
+
 <*
  Lays the whole interface out in a space `scale` times smaller and lets the pass
  stretch it back over the target: everything drawn comes out that much bigger,
@@ -1348,11 +1428,13 @@ fn Vec2 UiLayer.points(&self, Vec2 pixels)
  Takes effect on the next frame; the tree is re-laid out here rather than
  rebuilt, so nothing anybody typed or scrolled is lost.
 
- @param scale : `Target pixels per interface point, clamped to a sane range. 1 is the original coordinate space.`
+ @param scale : `Target pixels per interface point, clamped to [UI_SCALE_MIN, UI_SCALE_MAX]. 1 is the original coordinate space.`
 *>
 fn void UiLayer.set_scale(&self, float scale)
 {
-	float wanted = math::clamp(scale, 0.25f, 4.0f);
+	float wanted = math::clamp(scale, UI_SCALE_MIN, UI_SCALE_MAX);
+	float win = self.window_scale > 0.0f ? self.window_scale : 1.0f;
+	self.user_scale = math::clamp(wanted / win, UI_SCALE_MIN, UI_SCALE_MAX);
 	if (wanted == self.scale) return;
 	self.scale = wanted;
 	if (self.ui == null) return;
@@ -3791,11 +3873,13 @@ fn void ui_file_directory(cui::Ui* ui, String path) @local
 // ============================================================================
 
 <*
- Send the interface's copy and paste through this window's clipboard.
+ Syncs the display backing scale and sends copy and paste through this window's clipboard.
 *>
 fn void UiLayer.use_window(&self, c3w::Window* window)
 {
-	if (window == null || self.clipboard.user == window) return;
+	if (window == null) return;
+	self.set_window_scale(window.scale());
+	if (self.clipboard.user == window) return;
 	self.clipboard = { .read = &window_clipboard_read, .write = &window_clipboard_write, .user = window };
 }
 
@@ -3827,7 +3911,13 @@ fn void window_clipboard_write(void* window, String text) @local => ((c3w::Windo
 *>
 fn void UiLayer.feed(&self, Cursor cursor, KeyBits keys, String text, float dt_ms)
 {
-	if (self.ui == null) return;
+	if (self.ui == null || self.hidden)
+	{
+		self.wants_pointer = false;
+		self.wants_keys = false;
+		self.taken = { };
+		return;
+	}
 
 	self.held.clear();
 	foreach (key : c3w::EventKey::values)

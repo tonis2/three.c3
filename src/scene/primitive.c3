@@ -845,7 +845,7 @@ fn AssetId? Assets.built(&self, String key)
 		// Liveness first, for `Assets.load`'s reason: a swept slot keeps its key
 		// until something overwrites it, and matching on one would hand back an
 		// asset that is no longer there.
-		if (existing.alive && existing.path == key)
+		if (existing.alive && !existing.superseded && existing.path == key)
 		{
 			return { .index = (uint)i, .generation = existing.generation };
 		}

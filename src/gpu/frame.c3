@@ -686,7 +686,7 @@ fn void? Renderer.ensure_hdr_targets(&self, bool needs_target_color)
  Picks the HDR frame route (`HDR_CACHE_REUSE`, `HDR_CACHE_DIRTY`, or `HDR_FULL`)
  and updates scene-cache pixel accounting.
 *>
-fn FrameRoute Renderer.choose_hdr_route(&self, bool presenting, bool posted, float[4] clear, vk::Rect2D* out_dirty)
+fn FrameRoute Renderer.choose_hdr_route(&self, bool presenting, bool interface_over, bool posted, float[4] clear, vk::Rect2D* out_dirty)
 {
 	ulong cache_global = KEY_SEED;
 	cache_global = @hash_value(cache_global, clear);
@@ -703,7 +703,7 @@ fn FrameRoute Renderer.choose_hdr_route(&self, bool presenting, bool posted, flo
 	bool cache_safe = !self.scene_cache_disabled && !self.pass.scene_rect_partial
 		&& self.target.samples == SAMPLE_COUNT_1_BIT
 		&& self.pass.prepared_views.len() == 0
-		&& (posted || presenting || !self.ui.active());
+		&& (posted || presenting || !interface_over);
 	vk::Rect2D dirty = full;
 	if (cache_safe) { dirty = self.pass.scene_cache_update(&self.scene_cache, &self.target, cache_global); }
 	else { self.scene_cache.invalidate(); }
@@ -778,7 +778,7 @@ fn bool? Renderer.record_hdr_frame(&self, vk::CommandBuffer cmd, uint slot,
 	if (!posted) self.target.ensure_color(&self.gpu)!;
 
 	vk::Rect2D cache_dirty;
-	FrameRoute route = self.choose_hdr_route(presenting, posted, clear, &cache_dirty);
+	FrameRoute route = self.choose_hdr_route(presenting, interface_over, posted, clear, &cache_dirty);
 	bool cache_reuse = route == HDR_CACHE_REUSE;
 	bool cache_partial = route == HDR_CACHE_DIRTY;
 
@@ -892,22 +892,23 @@ fn bool? Renderer.record_hdr_frame(&self, vk::CommandBuffer cmd, uint slot,
  @param output_view : "A view of output"
  @param see_through : "Drawn over passthrough: no background, and alpha is coverage"
  @param output_eyes : "output holds a layer per view in TARGET_COLOR_FORMAT, a headset's eye images"
+ @param include_ui : "Whether to upload and composite the UI overlay when active"
  @require !output_eyes || (output != null && self.target.views > 1) : "Eye images are for a multiview target"
  @return "Whether the frame went to output; false when it went to target.color as usual"
 *>
 fn bool? Renderer.record_scene(&self, vk::CommandBuffer cmd, bool presenting = false, bool may_skip = false,
 	vk::Image output = (vk::Image)null, vk::ImageView output_view = (vk::ImageView)null, bool see_through = false,
-	bool output_eyes = false)
+	bool output_eyes = false, bool include_ui = true)
 {
 	float[4] clear = see_through ? (float[4]){ 0, 0, 0, 0 } : self.clear;
-	bool interface_over = !presenting && self.ui.active();
+	bool interface_over = include_ui && !presenting && self.ui.active();
 	bool direct_eyes = self.can_direct_eyes(output_eyes, interface_over);
 
 	self.pass.scene_tone = direct_eyes ? display_tone(self.post.tonemap_mode) : LINEAR;
 	self.pass.tone_exposure = self.post.tonemap_exposure;
 
 	uint slot = self.frames.slot;
-	self.ui.upload(&self.target)!;
+	if (include_ui && self.ui.active()) self.ui.upload(&self.target)!;
 	self.record_panels(cmd)!;
 
 	bool frame_skip = may_skip && self.active_profile().frame_skip;
@@ -1264,13 +1265,15 @@ fn bool? Renderer.frame(&self, long* wait_ns = null)
  than an OS window grab. Byte-identical across runs and across window sizes,
  because nothing about a window reaches it.
 
+ @param include_ui : "Whether to draw the UI overlay when active"
  @return `An Image owning its pixels — free it with Image.free.`
 *>
-fn image::Image? Renderer.capture(&self, alloc::Allocator allocator = mem, long* wait_ns = null, bool see_through = false)
+fn image::Image? Renderer.capture(&self, alloc::Allocator allocator = mem, long* wait_ns = null, bool see_through = false,
+	bool include_ui = true)
 {
 	vk::Memory readback = self.target.create_readback(&self.gpu)!;
 	defer readback.free();
-	self.render_offscreen(wait_ns, readback: &readback, see_through: see_through)!;
+	self.render_offscreen(wait_ns, readback: &readback, see_through: see_through, include_ui: include_ui)!;
 	// The buffer is host-coherent and the fence covers the copy, so there is
 	// nothing to invalidate and nothing to map — vk::Memory pages stay mapped.
 	// A see-through frame keeps its alpha: there, alpha is the picture.
@@ -1289,9 +1292,10 @@ fn image::Image? Renderer.capture(&self, alloc::Allocator allocator = mem, long*
 
  @param may_skip : `Whether a frame identical to the last one drawn may be left undrawn - see record_scene. False for three.render(), which is an explicit ask; the offscreen half of a host driving its own loop is what passes true.`
  @param see_through : `Drawn as for passthrough: no background, alpha is coverage.`
+ @param include_ui : `Whether to draw the UI overlay when active.`
 *>
 fn void? Renderer.render_offscreen(&self, long* wait_ns = null, bool may_skip = false, vk::Memory* readback = null,
-	bool see_through = false)
+	bool see_through = false, bool include_ui = true)
 {
 	if (wait_ns != null) *wait_ns = 0;
 	uint slot       = self.frames.slot;
@@ -1305,7 +1309,7 @@ fn void? Renderer.render_offscreen(&self, long* wait_ns = null, bool may_skip = 
 	vk::beginCommandBuffer(cmd, &&vk::commandBufferBeginInfo())!;
 
 	self.timer.begin(&self.gpu, cmd, slot)!;
-	self.record_scene(cmd, may_skip: may_skip, see_through: see_through)!;
+	self.record_scene(cmd, may_skip: may_skip, see_through: see_through, include_ui: include_ui)!;
 	if (readback != null) self.target.record_readback(cmd, readback);
 	self.timer.end(cmd, slot);
 
@@ -1325,10 +1329,12 @@ fn void? Renderer.render_offscreen(&self, long* wait_ns = null, bool may_skip = 
 
 <*
  Renders one frame and writes it to `path` as a PNG.
+
+ @param include_ui : "Whether to draw the UI overlay when active"
 *>
-fn void? Renderer.screenshot(&self, String path, long* wait_ns = null)
+fn void? Renderer.screenshot(&self, String path, long* wait_ns = null, bool include_ui = true)
 {
-	image::Image shot = self.capture(wait_ns: wait_ns)!;
+	image::Image shot = self.capture(wait_ns: wait_ns, include_ui: include_ui)!;
 	defer shot.free();
 	write_png(&shot, path)!;
 }

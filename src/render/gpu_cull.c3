@@ -221,7 +221,7 @@ fn void? MeshPass.record_gpu_cull(&self, Gpu* gpu, vk::CommandBuffer cmd, uint s
 		{
 			BucketCull bc = { .kind = NONE };
 			uint at = i < self.draw_indices.len() ? self.draw_indices[i] : NOT_DRAWN;
-			if (at != NOT_DRAWN && bucket.visible > 0 && bucket.material != LINE_MATERIAL)
+			if (at != NOT_DRAWN && bucket.visible > 0 && !is_line_material(bucket.material))
 			{
 				GpuMesh* mesh = self.assets.mesh(bucket.asset, bucket.mesh);
 				Material* material = self.material(bucket.material);

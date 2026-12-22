@@ -554,12 +554,13 @@ fn void the_pass_prebuilds_the_blended_lambert_variants() @test
 		pass.init(gpu, target)!!;
 		defer pass.free(gpu);
 
-		// Four states over one source — solid, lines, alpha, additive — and the
-		// sky, which is a fifth pipeline over a second source and so a second
-		// compile. It is built here for the same reason the four are: a scene
-		// that assigns a background should not pay a compile inside that frame.
-		test::@check(pass.pipelines.builds == 5,
-			"the pass built four pipelines from one shader and one from the sky, got %d",
+		// Five states over one source — solid, lines, depth-tested lines, alpha,
+		// additive — and the sky, which is a sixth pipeline over a second source
+		// and so a second compile. It is built here for the same reason the five
+		// are: a scene that assigns a background should not pay a compile inside
+		// that frame.
+		test::@check(pass.pipelines.builds == 6,
+			"the pass built five pipelines from one shader and one from the sky, got %d",
 			(int)pass.pipelines.builds);
 		test::@check(pass.pipelines.compiles == 2,
 			"with one compile for the mesh and one for the sky, got %d", (int)pass.pipelines.compiles);

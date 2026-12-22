@@ -603,7 +603,7 @@ fn void the_built_in_materials_refuse_a_map() @test
 		three::Assets* assets = &renderer.pass.assets;
 		int texture = assets.load_texture_file(&renderer.gpu, CHECKER)!!;
 
-		uint[2] built_in = { three::DEFAULT_MATERIAL, three::LINE_MATERIAL };
+		uint[3] built_in = { three::DEFAULT_MATERIAL, three::LINE_MATERIAL, three::LINE_MATERIAL_DEPTH };
 		foreach (index : built_in)
 		{
 			if (catch err = renderer.pass.set_material_map(&renderer.gpu, index, texture))

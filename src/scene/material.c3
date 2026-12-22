@@ -199,6 +199,21 @@ const uint MAX_PARALLAX_STEPS = 64;
 const uint LINE_MATERIAL = 1;
 
 <*
+ Built-in depth-tested line material (index 2 of `MeshPass.materials`), over `LINE_DEPTH_STATE`.
+*>
+const uint LINE_MATERIAL_DEPTH = 2;
+
+<*
+ Whether a material index names one of the built-in line materials.
+*>
+fn bool is_line_material(uint material) => material == LINE_MATERIAL || material == LINE_MATERIAL_DEPTH;
+
+<*
+ Whether a material index names one of the immutable built-in materials.
+*>
+fn bool is_builtin_material(uint material) => material == DEFAULT_MATERIAL || is_line_material(material);
+
+<*
  Where a material's uniforms begin in the push block.
 
  The mesh contract owns everything below this: `MESH_PUSH_FIELDS` ends with

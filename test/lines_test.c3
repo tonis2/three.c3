@@ -32,8 +32,10 @@ module three_tests::lines;
 
 import three;
 import three_tests::device;
+import image;
 import vk;
 import std::core::test;
+import std::math;
 
 <*
  A runtime with a headless device.
@@ -665,4 +667,114 @@ fn void a_click_goes_through_a_helper() @test
 		test::@check(result.value == `"piece"`, "the click reaches the piece, not the box drawn around it; got %s",
 			result.value);
 	};
+}
+
+fn uint red_pixels_in(image::Image* img, uint x0, uint y0, uint x1, uint y1)
+{
+	sz bpp = img.bytes_per_pixel();
+	uint count = 0;
+	for (uint y = y0; y < y1 && y < img.height; y++)
+	{
+		for (uint x = x0; x < x1 && x < img.width; x++)
+		{
+			sz at = ((sz)y * (sz)img.width + (sz)x) * bpp;
+			if (img.pixels[at] > 180 && img.pixels[at + 1] < 80 && img.pixels[at + 2] < 80) count++;
+		}
+	}
+	return count;
+}
+
+<*
+ `LINE_MATERIAL_DEPTH` hides behind solid geometry while `LINE_MATERIAL` draws
+ through it, and unoccluded segments remain visible.
+*>
+fn void depth_tested_line_material_is_occluded_by_solid_geometry() @test
+{
+	three::Renderer* renderer = device::borrow(200, 150);
+	defer device::release();
+
+	three::Assets* assets = &renderer.pass.assets;
+	three::Scene* scene = renderer.pass.scene;
+	renderer.clear = { 0.02, 0.02, 0.02, 1.0 };
+
+	three::AssetId box_asset = assets.primitive(&renderer.gpu, three::box_shape(1, 1, 1))!!;
+	three::NodeId box = scene.add_mesh(box_asset, 0);
+	scene.set_color(box, { 0.6, 0.6, 0.6, 1.0 });
+
+	three::AssetId seg_asset = assets.lines(&renderer.gpu, { .kind = three::LineKind.SEGMENT })!!;
+	three::NodeId line = scene.add_mesh(seg_asset, 0);
+	scene.set_position(line, { -3.0, 0.0, -1.0 });
+	scene.set_scale(line, { 6.0, 1.0, 1.0 });
+	scene.set_color(line, { 1.0, 0.0, 0.0, 1.0 });
+	scene.set_material(line, three::LINE_MATERIAL);
+
+	renderer.pass.camera = three::default_camera();
+	renderer.pass.camera.target = { 0, 0, 0 };
+	renderer.pass.camera.yaw = 0;
+	renderer.pass.camera.pitch = 0;
+	renderer.pass.camera.distance = 5;
+	renderer.pass.derive_camera_planes();
+
+	image::Image overlay = renderer.capture()!!;
+	defer overlay.free();
+	uint center_overlay = red_pixels_in(&overlay, 85, 65, 115, 85);
+	uint side_overlay = red_pixels_in(&overlay, 140, 65, 195, 85);
+	test::@check(center_overlay > 0, "overlay LINE_MATERIAL should draw across the cube");
+	test::@check(side_overlay > 0, "overlay LINE_MATERIAL should draw beside the cube");
+
+	scene.set_material(line, three::LINE_MATERIAL_DEPTH);
+	image::Image depth_shot = renderer.capture()!!;
+	defer depth_shot.free();
+	uint center_depth = red_pixels_in(&depth_shot, 85, 65, 115, 85);
+	uint side_depth = red_pixels_in(&depth_shot, 140, 65, 195, 85);
+	test::@check(center_depth == 0, "LINE_MATERIAL_DEPTH should be occluded behind the cube, got %d red px", center_depth);
+	test::@check(side_depth > 0, "LINE_MATERIAL_DEPTH should stay visible outside the cube");
+}
+
+<*
+ `LINE_MATERIAL_DEPTH` sorts after opaque geometry and before transparent and
+ overlay `LINE_MATERIAL` buckets.
+*>
+fn void depth_tested_line_material_sorts_between_opaque_and_transparent() @test
+{
+	three::Renderer* renderer = device::borrow(200, 150);
+	defer device::release();
+
+	three::Assets* assets = &renderer.pass.assets;
+	three::Scene* scene = renderer.pass.scene;
+	uint glass = renderer.pass.create_texture_material(three::NO_TEXTURE, three::SIDE_FRONT, three::BLENDING_NORMAL)!!;
+
+	three::AssetId box_asset = assets.primitive(&renderer.gpu, three::box_shape(1, 1, 1))!!;
+	three::AssetId seg_asset = assets.lines(&renderer.gpu, { .kind = three::LineKind.SEGMENT })!!;
+
+	scene.add_mesh(box_asset, 0);
+	three::NodeId glass_node = scene.add_mesh(box_asset, 0);
+	scene.set_material(glass_node, glass);
+	three::NodeId depth_line = scene.add_mesh(seg_asset, 0);
+	scene.set_material(depth_line, three::LINE_MATERIAL_DEPTH);
+	three::NodeId overlay_line = scene.add_mesh(seg_asset, 0);
+	scene.set_material(overlay_line, three::LINE_MATERIAL);
+
+	bool[] transparent = alloc::new_array(tmem, bool, renderer.pass.materials.len());
+	transparent[glass] = true;
+	Matrix4f vp = three::default_camera().view_projection(200.0f / 150.0f);
+	scene.update(assets, vp, transparent);
+
+	int opaque_at = -1;
+	int depth_at = -1;
+	int glass_at = -1;
+	int overlay_at = -1;
+	foreach (i, b : scene.buckets)
+	{
+		if (b.material == three::DEFAULT_MATERIAL) opaque_at = (int)i;
+		if (b.material == three::LINE_MATERIAL_DEPTH) depth_at = (int)i;
+		if (b.material == glass) glass_at = (int)i;
+		if (b.material == three::LINE_MATERIAL) overlay_at = (int)i;
+	}
+	test::@check(opaque_at >= 0 && depth_at >= 0 && glass_at >= 0 && overlay_at >= 0,
+		"expected all 4 buckets: opaque=%d depth=%d glass=%d overlay=%d",
+		opaque_at, depth_at, glass_at, overlay_at);
+	test::@check(opaque_at < depth_at && depth_at < glass_at && glass_at < overlay_at,
+		"expected opaque < depth < glass < overlay, got %d < %d < %d < %d",
+		opaque_at, depth_at, glass_at, overlay_at);
 }

@@ -736,20 +736,20 @@ fn void opaque_render_order_and_front_to_back_sorting() @test
 	three::AssetId mesh_c = add_test_asset(&assets, 1, unit);
 	three::AssetId mesh_d = add_test_asset(&assets, 1, unit);
 
-	// Material indices (0=DEFAULT, 1=LINE_MATERIAL, 2..6=custom).
-	const uint MAT_GROUND = 2; // renderOrder +2 (even when close, draws after roofs/walls/default)
-	const uint MAT_WALL   = 3; // renderOrder -1
-	const uint MAT_ROOF   = 4; // renderOrder -2 (even when far, draws first)
-	const uint MAT_FAR_DEF = 5; // renderOrder 0, far
-	const uint MAT_NEAR_DEF = 6; // renderOrder 0, near
-	const uint MAT_GLASS_NEAR = 7; // transparent, near
-	const uint MAT_GLASS_FAR  = 8; // transparent, far
+	// Material indices (0=DEFAULT, 1=LINE_MATERIAL, 2=LINE_MATERIAL_DEPTH, 3..9=custom).
+	const uint MAT_GROUND = 3; // renderOrder +2 (even when close, draws after roofs/walls/default)
+	const uint MAT_WALL   = 4; // renderOrder -1
+	const uint MAT_ROOF   = 5; // renderOrder -2 (even when far, draws first)
+	const uint MAT_FAR_DEF = 6; // renderOrder 0, far
+	const uint MAT_NEAR_DEF = 7; // renderOrder 0, near
+	const uint MAT_GLASS_NEAR = 8; // transparent, near
+	const uint MAT_GLASS_FAR  = 9; // transparent, far
 
-	bool[10] transparent;
+	bool[11] transparent;
 	transparent[MAT_GLASS_NEAR] = true;
 	transparent[MAT_GLASS_FAR] = true;
 
-	int[10] orders;
+	int[11] orders;
 	orders[MAT_GROUND] = 2;
 	orders[MAT_WALL]   = -1;
 	orders[MAT_ROOF]   = -2;

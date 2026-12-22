@@ -5152,15 +5152,16 @@ fn void sync_offsets_in_a_blend_land_where_they_say() @test
  version of this check written on one repeated body would pass against the cache
  that had the defect.
 
- Five entries are never evictable and are added to the cap here rather than
- glossed: the pass holds `mesh.shady` over four render states for its whole life
- — `SOLID_STATE` and `LINE_STATE` for `DEFAULT_MATERIAL` and `LINE_MATERIAL`,
- plus `ALPHA_STATE` and `ADDITIVE_STATE`, which `MeshPass.init` builds up front so
- that `create_texture_material` can stay device-free — and `sky.shady` beside
- them. The number was two until blending arrived and four until the sky; it is
- written as a number rather than read off the pass because the claim being made
- is about what an *agent's* shaders leave behind, and a cap that quietly grew
- with the built-ins would stop making it.
+ Six entries are never evictable and are added to the cap here rather than
+ glossed: the pass holds `mesh.shady` over five render states for its whole life
+ — `SOLID_STATE`, `LINE_STATE`, and `LINE_DEPTH_STATE` for `DEFAULT_MATERIAL`,
+ `LINE_MATERIAL`, and `LINE_MATERIAL_DEPTH`, plus `ALPHA_STATE` and
+ `ADDITIVE_STATE`, which `MeshPass.init` builds up front so that
+ `create_texture_material` can stay device-free — and `sky.shady` beside them.
+ The number was two until blending arrived, four until the sky, and five until
+ depth-tested lines; it is written as a number rather than read off the pass
+ because the claim being made is about what an *agent's* shaders leave behind,
+ and a cap that quietly grew with the built-ins would stop making it.
 
  **Proved by injection.** `PipelineCache.trim` returning immediately, which is
  the cache exactly as §1 describes it: "twelve compiles left 16 entries, and the
@@ -5183,10 +5184,10 @@ fn void an_agent_iterating_on_a_shader_does_not_accumulate_pipelines() @test
 		test::@check(result.ok, "the script succeeded: %s", result.error);
 
 		three::PipelineCache* cache = &run.pass.pipelines;
-		// Five built-in ones: four states over `mesh.shady` and the sky.
-		sz cap = (sz)three::MAX_UNUSED_PIPELINES + 5;
+		// Six built-in ones: five states over `mesh.shady` (including LINE_DEPTH_STATE) and the sky.
+		sz cap = (sz)three::MAX_UNUSED_PIPELINES + 6;
 		test::@check(cache.entries.len() <= cap,
-			"twelve compiles left %d entries, and the cap plus the five built-in ones is %d",
+			"twelve compiles left %d entries, and the cap plus the six built-in ones is %d",
 			(int)cache.entries.len(), (int)cap);
 		test::@check(cache.evictions > 0, "something was actually evicted: %d", cache.evictions);
 		test::@check(cache.modules.len() <= cap,

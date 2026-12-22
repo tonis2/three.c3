@@ -3382,6 +3382,7 @@ fn void Scene.update(
  is several orders of magnitude past the point at which the `List{Material}`
  holding them stopped fitting in memory.
 *>
+const uint LINE_DEPTH_ORDER  = 0xfffffffd;
 const uint TRANSPARENT_ORDER = 0xfffffffe;
 
 <*
@@ -3409,6 +3410,7 @@ const uint TRANSPARENT_ORDER = 0xfffffffe;
 fn uint draw_order(uint material, bool transparent) @local
 {
 	if (material == LINE_MATERIAL) return 0xffffffffu;
+	if (material == LINE_MATERIAL_DEPTH) return LINE_DEPTH_ORDER;
 	return transparent ? TRANSPARENT_ORDER : material;
 }
 
@@ -4310,7 +4312,7 @@ fn void Scene.build_draw_list(
 		while (opaque_end < self.buckets.len())
 		{
 			Bucket* b = &self.buckets[opaque_end];
-			if (b.is_transparent || b.material == LINE_MATERIAL) break;
+			if (b.is_transparent || is_line_material(b.material)) break;
 			opaque_end++;
 		}
 		if (opaque_end > 1)

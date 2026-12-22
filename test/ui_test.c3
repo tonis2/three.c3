@@ -3421,3 +3421,132 @@ fn void the_interface_follows_the_target_when_it_is_resized() @test
 	};
 }
 
+<*
+ `Renderer.capture(include_ui: false)` skips the UI overlay without destroying
+ or unmounting a live foreign widget tree.
+*>
+fn void capture_without_ui_preserves_live_tree() @test
+{
+	@with_renderer(; three::Renderer* renderer)
+	{
+		renderer.clear = { 0.02, 0.02, 0.02, 1.0 };
+
+		image::Image bare = renderer.capture()!!;
+		defer bare.free();
+
+		cui::Ui* ui = renderer.ui.context(&renderer.gpu, &renderer.target);
+		cui::Element* root = ui.@node(
+			(cui::widgets::Anchored){
+				.h = cui::widgets::CrossAlign.START,
+				.v = cui::widgets::CrossAlign.START,
+			},
+			ui.@node(
+				(cui::widgets::Rectangle){
+					.size = { 40, 40 },
+					.style = { .color = { 1.0, 0.0, 0.0, 1.0 } },
+				}
+			)
+		);
+		renderer.ui.set_root(root);
+
+		image::Image with_ui = renderer.capture()!!;
+		defer with_ui.free();
+		test::@check(red_at(&with_ui, 10, 10), "default capture should include the UI overlay");
+
+		image::Image without_ui = renderer.capture(include_ui: false)!!;
+		defer without_ui.free();
+		test::@check(differing(&bare, &without_ui) == 0, "capture(include_ui: false) should match bare scene");
+		test::@check(renderer.ui.ui != null && renderer.ui.foreign == root, "foreign tree must stay mounted");
+
+		image::Image restored = renderer.capture()!!;
+		defer restored.free();
+		test::@check(red_at(&restored, 10, 10), "subsequent capture should still draw the preserved tree");
+	};
+}
+
+<*
+ `UiLayer.set_visible(false)` hides rendering and drops pointer claims while
+ keeping the mounted tree intact.
+*>
+fn void ui_visible_toggle_is_non_destructive() @test
+{
+	@with_renderer(; three::Renderer* renderer)
+	{
+		renderer.clear = { 0.02, 0.02, 0.02, 1.0 };
+		image::Image bare = renderer.capture()!!;
+		defer bare.free();
+
+		cui::Ui* ui = renderer.ui.context(&renderer.gpu, &renderer.target);
+		cui::Element* root = ui.@node(
+			(cui::widgets::Rectangle){
+				.size = { 60, 60 },
+				.style = { .color = { 1.0, 0.0, 0.0, 1.0 } },
+			}
+		);
+		renderer.ui.set_root(root);
+		test::@check(renderer.ui.visible() && renderer.ui.active(), "UI should start visible and active");
+
+		renderer.ui.set_visible(false);
+		test::@check(!renderer.ui.visible() && !renderer.ui.active(), "hidden UI must report inactive");
+
+		renderer.ui.feed({ .x = 10, .y = 10, .inside = true }, {}, "", 16.0f);
+		test::@check(!renderer.ui.wants_pointer, "hidden UI must not capture the pointer");
+
+		image::Image hidden = renderer.capture()!!;
+		defer hidden.free();
+		test::@check(differing(&bare, &hidden) == 0, "hidden UI must not draw");
+		test::@check(renderer.ui.ui != null && renderer.ui.foreign == root, "hiding must keep the live tree");
+
+		renderer.ui.set_visible(true);
+		test::@check(renderer.ui.visible() && renderer.ui.active(), "showing UI must restore active state");
+		image::Image shown = renderer.capture()!!;
+		defer shown.free();
+		test::@check(red_at(&shown, 10, 10), "showing UI must draw the preserved tree again");
+	};
+}
+
+<*
+ User scale and display backing scale multiply together, ignore invalid window
+ scales, clamp to `[UI_SCALE_MIN, UI_SCALE_MAX]`, and keep `set_scale`
+ consistent without double-scaling.
+*>
+fn void window_and_user_scale_combine_and_clamp() @test
+{
+	@with_renderer(; three::Renderer* renderer)
+	{
+		renderer.ui.context(&renderer.gpu, &renderer.target);
+
+		renderer.ui.set_user_scale(1.25f);
+		test::eq_approx(renderer.ui.scale, 1.25f, 4);
+
+		// Delayed Wayland scale arriving after frame 1 multiplies into user_scale.
+		renderer.ui.set_window_scale(2.0f);
+		test::eq_approx(renderer.ui.scale, 2.5f, 4);
+		test::eq_approx(renderer.ui.ui.size.x, (float)W / 2.5f, 3);
+		test::eq_approx(renderer.ui.ui.size.y, (float)H / 2.5f, 3);
+
+		// Invalid window scales leave the current scale untouched.
+		renderer.ui.set_window_scale(0.0f);
+		test::eq_approx(renderer.ui.scale, 2.5f, 4);
+		renderer.ui.set_window_scale(-1.0f);
+		test::eq_approx(renderer.ui.scale, 2.5f, 4);
+
+		// Clamping bounds.
+		renderer.ui.set_user_scale(10.0f);
+		test::eq_approx(renderer.ui.scale, three::UI_SCALE_MAX, 4);
+		renderer.ui.set_user_scale(0.01f);
+		test::eq_approx(renderer.ui.user_scale, three::UI_SCALE_MIN, 4);
+		test::eq_approx(renderer.ui.scale, 0.5f, 4);
+		renderer.ui.set_window_scale(1.0f);
+		test::eq_approx(renderer.ui.scale, three::UI_SCALE_MIN, 4);
+
+		// Legacy set_scale stores the derived user_scale so a repeated window scale does not double-scale.
+		renderer.ui.set_window_scale(2.0f);
+		renderer.ui.set_scale(3.0f);
+		test::eq_approx(renderer.ui.scale, 3.0f, 4);
+		test::eq_approx(renderer.ui.user_scale, 1.5f, 4);
+		renderer.ui.set_window_scale(2.0f);
+		test::eq_approx(renderer.ui.scale, 3.0f, 4);
+	};
+}
+

@@ -1062,7 +1062,7 @@ fn void the_built_in_materials_refuse_dispose() @test
 {
 	@with_pass(; three::Renderer* renderer)
 	{
-		uint[2] built_in = { three::DEFAULT_MATERIAL, three::LINE_MATERIAL };
+		uint[3] built_in = { three::DEFAULT_MATERIAL, three::LINE_MATERIAL, three::LINE_MATERIAL_DEPTH };
 		foreach (index : built_in)
 		{
 			if (catch err = renderer.pass.dispose_material(&renderer.gpu, index))
@@ -1176,4 +1176,124 @@ fn int solid_texture(three::Renderer* renderer, char r, char g, char b)
 		.pixels = pixels[..],
 	};
 	return renderer.pass.assets.claim_texture(&renderer.gpu, one)!!;
+}
+
+const String RELOAD_PATH = "build/unload_reload_test.glb";
+
+<*
+ Reloading an unreferenced path replaces it in place with the new file's data.
+*>
+fn void reload_replaces_unreferenced_asset_from_disk() @test
+{
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Assets* assets = &renderer.pass.assets;
+		three::Scene* scene = renderer.pass.scene;
+		defer (void)file::delete(RELOAD_PATH);
+
+		@pool() { file::save(RELOAD_PATH, file::load_temp(FIXTURE)!!)!!; };
+		three::AssetId first = assets.load(&renderer.gpu, RELOAD_PATH)!!;
+		three::NodeId group = scene.add_group(scene.root, "first");
+		renderer.pass.place(first, group);
+		renderer.render_offscreen()!!;
+		scene.remove(group);
+
+		sz table_before = assets.assets.len();
+		@pool() { file::save(RELOAD_PATH, file::load_temp(SHARED)!!)!!; };
+		three::AssetId reloaded = assets.reload(&renderer.gpu, RELOAD_PATH)!!;
+
+		test::@check(reloaded.generation != first.generation, "reloaded asset should bump generation");
+		test::@check(assets.assets.len() == table_before, "reloading unreferenced asset should reuse its slot");
+		test::@check(assets.find_loaded(RELOAD_PATH) == reloaded, "find_loaded should return the reloaded handle");
+		test::@check(assets.slot(reloaded).meshes.len() == 4,
+			"expected 4 meshes from reloaded SHARED fixture, got %d", assets.slot(reloaded).meshes.len());
+	};
+}
+
+<*
+ Reloading a referenced path keeps the old asset alive for existing nodes while
+ pointing `find_loaded` at the new one, and `unload_unused` sweeps the old slot.
+*>
+fn void reload_keeps_referenced_asset_alive_until_unloaded() @test
+{
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Assets* assets = &renderer.pass.assets;
+		three::Scene* scene = renderer.pass.scene;
+		defer (void)file::delete(RELOAD_PATH);
+
+		@pool() { file::save(RELOAD_PATH, file::load_temp(FIXTURE)!!)!!; };
+		three::AssetId first = assets.load(&renderer.gpu, RELOAD_PATH)!!;
+		three::NodeId old_group = scene.add_group(scene.root, "old");
+		renderer.pass.place(first, old_group);
+		renderer.render_offscreen()!!;
+
+		@pool() { file::save(RELOAD_PATH, file::load_temp(SHARED)!!)!!; };
+		three::AssetId reloaded = assets.reload(&renderer.gpu, RELOAD_PATH)!!;
+		test::@check(reloaded != first, "reload should return a new AssetId");
+		test::@check(assets.find_loaded(RELOAD_PATH) == reloaded, "find_loaded should return the new AssetId");
+		test::@check(assets.slot(first) != null, "old referenced asset must stay alive");
+		test::@check(assets.slot(first).meshes.len() == 2, "old asset should keep its original meshes");
+		test::@check(assets.slot(reloaded).meshes.len() == 4, "new asset should carry the new meshes");
+
+		three::NodeId new_group = scene.add_group(scene.root, "new");
+		renderer.pass.place(reloaded, new_group);
+		scene.remove(old_group);
+		three::UnloadReport report = assets.unload_unused(&renderer.gpu);
+		test::@check(report.assets >= 1, "unload_unused should free the superseded slot");
+		test::@check(assets.slot(first) == null, "superseded asset should be freed after last ref drops");
+		test::@check(assets.slot(reloaded) != null, "new referenced asset must stay resident");
+	};
+}
+
+<*
+ A failed reload leaves the previous cached asset live and searchable.
+*>
+fn void reload_failure_leaves_existing_asset_intact() @test
+{
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Assets* assets = &renderer.pass.assets;
+		defer (void)file::delete(RELOAD_PATH);
+
+		@pool() { file::save(RELOAD_PATH, file::load_temp(FIXTURE)!!)!!; };
+		three::AssetId first = assets.load(&renderer.gpu, RELOAD_PATH)!!;
+
+		file::save(RELOAD_PATH, "not a glb file")!!;
+		test::@check(!@ok(assets.reload(&renderer.gpu, RELOAD_PATH)), "corrupt file reload must fail");
+		test::@check(assets.find_loaded(RELOAD_PATH) == first, "existing handle must remain in cache");
+		test::@check(assets.slot(first) != null, "existing asset must remain alive");
+	};
+}
+
+<*
+ Reloading a path invalidates any cached `<wireframe path#...>` asset for it.
+*>
+fn void reload_invalidates_cached_wireframe() @test
+{
+	@with_pass(; three::Renderer* renderer)
+	{
+		three::Assets* assets = &renderer.pass.assets;
+		three::Scene* scene = renderer.pass.scene;
+		defer (void)file::delete(RELOAD_PATH);
+
+		@pool() { file::save(RELOAD_PATH, file::load_temp(FIXTURE)!!)!!; };
+		three::AssetId first = assets.load(&renderer.gpu, RELOAD_PATH)!!;
+		three::NodeId group = scene.add_group(scene.root, "wf");
+		renderer.pass.place(first, group);
+		renderer.render_offscreen()!!;
+
+		three::AssetId wire1 = assets.wireframe(&renderer.gpu, first, 0)!!;
+		scene.remove(group);
+
+		@pool() { file::save(RELOAD_PATH, file::load_temp(SHARED)!!)!!; };
+		three::AssetId reloaded = assets.reload(&renderer.gpu, RELOAD_PATH)!!;
+		test::@check(assets.slot(wire1) == null, "unreferenced wireframe cache entry should be freed on reload");
+
+		three::NodeId group2 = scene.add_group(scene.root, "wf2");
+		renderer.pass.place(reloaded, group2);
+		renderer.render_offscreen()!!;
+		three::AssetId wire2 = assets.wireframe(&renderer.gpu, reloaded, 0)!!;
+		test::@check(wire2 != wire1, "regenerated wireframe should not return the invalidated asset");
+	};
 }

@@ -152,7 +152,7 @@ fn void MeshPass.release_script_materials(&self, Gpu* gpu)
 	foreach (i, &material : self.materials)
 	{
 		if (!material.alive || material.released) continue;
-		if ((uint)i == DEFAULT_MATERIAL || (uint)i == LINE_MATERIAL) continue;
+		if (is_builtin_material((uint)i)) continue;
 		material.released = true;
 		self.pending_materials++;
 	}

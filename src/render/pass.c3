@@ -159,9 +159,10 @@ struct MeshPass
 	// — the cache owns every pipeline it hands out and frees them all.
 	PipelineCache pipelines;
 	MeshPipeline* pipeline;
-	// The same shader over `LINE_STATE`. `LINE_MATERIAL` is the index that reaches
-	// it, and this is the pointer that index resolves to.
+	// The same shader over `LINE_STATE` and `LINE_DEPTH_STATE`. `LINE_MATERIAL`
+	// and `LINE_MATERIAL_DEPTH` are the indices that reach them.
 	MeshPipeline* line_pipeline;
+	MeshPipeline* line_depth_pipeline;
 	// The same shader again, over `ALPHA_STATE` and `ADDITIVE_STATE`. These are
 	// what a `three.MeshLambertMaterial` with `transparent: true` draws with.
 	// 
@@ -181,6 +182,7 @@ struct MeshPass
 	// pays neither the compile nor the module with no fit table in it.
 	MeshPipeline* reference_pipeline;
 	MeshPipeline* reference_line_pipeline;
+	MeshPipeline* reference_line_depth_pipeline;
 	MeshPipeline* reference_alpha_pipeline;
 	MeshPipeline* reference_additive_pipeline;
 	bool reference_ready;
@@ -588,6 +590,7 @@ fn MeshPass? MeshPass.init(&self, Gpu* gpu, Target* target)
 		// whichever frame first added a box helper, and the whole point of a debug
 		// tool is that reaching for it is free.
 		self.line_pipeline = self.pipelines.acquire(gpu, target, LINE_STATE, ShaderPass.MESH)!;
+		self.line_depth_pipeline = self.pipelines.acquire(gpu, target, LINE_DEPTH_STATE, ShaderPass.MESH)!;
 
 		// And the two blended variants, for the same reason and at the same price.
 		// Neither is claimed by a built-in material, so unlike the two above they
@@ -637,10 +640,13 @@ fn MeshPass? MeshPass.init(&self, Gpu* gpu, Target* target)
 	// keeps a wireframe from losing half its edges to a rule about triangles.
 	self.pipelines.retain(self.line_pipeline);
 	self.claim_slot({ .pipeline = self.line_pipeline, .cull = CULL_MODE_NONE, .fragment = "", .texture = NO_TEXTURE });
-	// After the two above rather than before them, which is what makes
-	// `live_materials` mean "materials a script made and could dispose". The two
+	// `LINE_MATERIAL_DEPTH` is index 2: same unculled line shader with depth test enabled.
+	self.pipelines.retain(self.line_depth_pipeline);
+	self.claim_slot({ .pipeline = self.line_depth_pipeline, .cull = CULL_MODE_NONE, .fragment = "", .texture = NO_TEXTURE });
+	// After the built-ins above rather than before them, which is what makes
+	// `live_materials` mean "materials a script made and could dispose". The
 	// built-in slots are refused by `editable` and are never collected, so
-	// counting them would put a permanent 2 into the number a script watches and
+	// counting them would put a permanent 3 into the number a script watches and
 	// into every sentence `note_material_claimed` prints.
 	self.live_materials = 0;
 
@@ -932,20 +938,25 @@ fn Material* MeshPass.material(&self, uint index)
 	return material;
 }
 
+fn bool MeshPass.is_line_pipeline(&self, MeshPipeline* pipeline)
+{
+	return pipeline == self.line_pipeline || pipeline == self.line_depth_pipeline;
+}
+
 <*
  The material an agent is allowed to change, or a fault saying why not.
 
  The built-in materials are refused. `DEFAULT_MATERIAL` is shared by every node
- that was never given one of its own and `LINE_MATERIAL` by every debug line, so
- editing either would reach across every node at once through a handle that reads
- like it names one thing. Every setter below goes through here, which keeps that
- rule in one place rather than in each of them.
+ that was never given one of its own and `LINE_MATERIAL` / `LINE_MATERIAL_DEPTH`
+ by debug lines, so editing any of them would reach across every node at once
+ through a handle that reads like it names one thing. Every setter below goes
+ through here, which keeps that rule in one place rather than in each of them.
 
- @return ? MATERIAL_UNKNOWN : `No such material, or one of the two built-in ones, which are shared.`
+ @return ? MATERIAL_UNKNOWN : `No such material, or one of the built-in ones, which are shared.`
 *>
 fn Material*? MeshPass.editable(&self, uint index)
 {
-	if (index == DEFAULT_MATERIAL || index == LINE_MATERIAL) return MATERIAL_UNKNOWN~;
+	if (is_builtin_material(index)) return MATERIAL_UNKNOWN~;
 	Material* material = self.material(index);
 	if (material == null) return MATERIAL_UNKNOWN~;
 	return material;
@@ -1177,6 +1188,7 @@ fn void? MeshPass.ensure_reference_pipelines(&self, Gpu* gpu, Target* target)
 	{
 		self.reference_pipeline = self.pipelines.acquire(gpu, target, SOLID_STATE, ShaderPass.MESH_REFERENCE)!;
 		self.reference_line_pipeline = self.pipelines.acquire(gpu, target, LINE_STATE, ShaderPass.MESH_REFERENCE)!;
+		self.reference_line_depth_pipeline = self.pipelines.acquire(gpu, target, LINE_DEPTH_STATE, ShaderPass.MESH_REFERENCE)!;
 		self.reference_alpha_pipeline = self.pipelines.acquire(gpu, target, ALPHA_STATE, ShaderPass.MESH_REFERENCE)!;
 		self.reference_additive_pipeline = self.pipelines.acquire(
 			gpu, target, ADDITIVE_STATE, ShaderPass.MESH_REFERENCE)!;
@@ -1498,7 +1510,7 @@ fn bool MeshPass.prepassed(&self, Material* material)
 {
 	if (!self.prepass.live) return false;
 	if (material.blend != BlendMode.NONE) return false;
-	if (material.pipeline == self.line_pipeline) return false;
+	if (self.is_line_pipeline(material.pipeline)) return false;
 	if (material.vertex.len > 0) return false;
 	if (material.fragment_discards) return false;
 	if (material.alpha_test > 0.0f)
@@ -1825,6 +1837,7 @@ fn MeshPipeline* MeshPass.draw_pipeline(&self, uint material, bool rigid = false
 	}
 	if (pipeline == self.pipeline) return self.reference_pipeline;
 	if (pipeline == self.line_pipeline) return self.reference_line_pipeline;
+	if (pipeline == self.line_depth_pipeline) return self.reference_line_depth_pipeline;
 	if (pipeline == self.alpha_pipeline) return self.reference_alpha_pipeline;
 	if (pipeline == self.additive_pipeline) return self.reference_additive_pipeline;
 	return pipeline;
@@ -2137,7 +2150,7 @@ fn bool MeshPass.casts_shadow(&self, Material* material)
 {
 	if (material.cast_shadow_off) return false;
 	if (material.blend != BlendMode.NONE) return false;
-	if (material.pipeline == self.line_pipeline) return false;
+	if (self.is_line_pipeline(material.pipeline)) return false;
 	return true;
 }
 
@@ -2911,7 +2924,7 @@ fn void? MeshPass.resolve_preskinned_pipelines(&self, Gpu* gpu, Target* target)
 fn bool MeshPass.cuts_as_coverage(&self, Material* material)
 {
 	return self.cutout_coverage && material.alpha_test > 0.0f && material.blend == BlendMode.NONE
-		&& material.pipeline != self.line_pipeline;
+		&& !self.is_line_pipeline(material.pipeline);
 }
 
 <*
@@ -4903,6 +4916,7 @@ fn void MeshPass.free(&self, Gpu* gpu)
 	self.pipelines.free(gpu);
 	self.pipeline = null;
 	self.line_pipeline = null;
+	self.line_depth_pipeline = null;
 	// The same treatment and for the same reason: these are borrows into a cache
 	// that has just destroyed every entry it owned, so there is nothing to give
 	// back — only a pointer that must stop looking live.
@@ -4911,6 +4925,7 @@ fn void MeshPass.free(&self, Gpu* gpu)
 	self.sky_pipeline = null;
 	self.reference_pipeline = null;
 	self.reference_line_pipeline = null;
+	self.reference_line_depth_pipeline = null;
 	self.reference_alpha_pipeline = null;
 	self.reference_additive_pipeline = null;
 	self.reference_ready = false;

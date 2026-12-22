@@ -812,6 +812,9 @@ struct Asset
 	// freed, which is what makes every outstanding `AssetId` to it stale.
 	uint generation;
 	bool alive;
+	// True after `Assets.reload` replaced this path while live nodes still
+	// hold references to this occupant.
+	bool superseded;
 }
 
 <*
@@ -1547,6 +1550,7 @@ fn AssetId Assets.claim_slot(&self, Asset asset)
 
 	Asset* filed = &self.assets[index];
 	filed.alive = true;
+	filed.superseded = false;
 	filed.refs = 0;
 	return { .index = index, .generation = filed.generation };
 }
@@ -1561,7 +1565,7 @@ fn void free_asset_memory(Gpu* gpu, Asset* asset)
 	foreach (&mesh : asset.meshes) mesh.free_buffers(gpu);
 	asset.meshes.free();
 	free_navigation(asset);
-	free_nodes(asset);
+	free_nodes(gpu, asset);
 	free_physics(asset);
 	free_stream(asset);
 	asset.material_rests.free();
@@ -1626,6 +1630,7 @@ fn void Assets.free_slot(&self, Gpu* gpu, uint index)
 	asset.bounds = { };
 	asset.refs = 0;
 	asset.alive = false;
+	asset.superseded = false;
 	// The climb is what makes every outstanding `AssetId` to this slot stale.
 	asset.generation++;
 	self.free_slots.push(index);
@@ -2803,6 +2808,61 @@ fn AssetId? Assets.load(&self, Gpu* gpu, String path)
 }
 
 <*
+ Reload a `.glb` or `.gltf` from disk, replacing its cached entry.
+
+ Reads and parses before touching the live cache so a failed reload leaves the
+ existing asset intact. Unreferenced previous occupants are freed immediately
+ (retiring device resources through `DeletionQueue`); referenced ones are marked
+ `superseded` so live nodes keep drawing until removed and swept by
+ `unload_unused`. Cached `<wireframe <path>#...>` entries are handled the same
+ way.
+
+ @param gpu : "GPU device for basis targets and retiring freed resources, or null"
+ @param path : "Path to the `.glb` or `.gltf` to reload"
+ @return "The newly loaded asset handle"
+ @return? ASSET_HAS_NO_MESHES, gltf::open!
+*>
+fn AssetId? Assets.reload(&self, Gpu* gpu, String path)
+{
+	if (!self.started) self.init();
+
+	Asset fresh = read_asset(path, basis_targets(gpu))!;
+
+	@pool()
+	{
+		String wire_prefix = string::tformat("<wireframe %s#", path);
+		AssetId existing = self.find_loaded(path);
+		if (existing.is_set())
+		{
+			Asset* old = &self.assets[existing.index];
+			if (old.refs == 0)
+			{
+				self.free_slot(gpu, existing.index);
+			}
+			else
+			{
+				old.superseded = true;
+			}
+		}
+
+		foreach (i, &slot : self.assets)
+		{
+			if (!slot.alive || slot.superseded || !slot.path.starts_with(wire_prefix)) continue;
+			if (slot.refs == 0)
+			{
+				self.free_slot(gpu, (uint)i);
+			}
+			else
+			{
+				slot.superseded = true;
+			}
+		}
+	};
+
+	return self.adopt(gpu, fresh);
+}
+
+<*
  The live asset loaded from this path, or `NO_ASSET`.
 *>
 fn AssetId Assets.find_loaded(&self, String path)
@@ -2811,7 +2871,7 @@ fn AssetId Assets.find_loaded(&self, String path)
 	{
 		// Dead slots keep their path until they are overwritten, so the liveness
 		// test is what stops an unloaded file being handed back as loaded.
-		if (existing.alive && existing.path == path)
+		if (existing.alive && !existing.superseded && existing.path == path)
 		{
 			return { .index = (uint)i, .generation = existing.generation };
 		}
@@ -3561,7 +3621,7 @@ fn sz shortest(sz have, gltf::GltfStream* stream, sz accessor) @local
  tree freed in one and not the other is a leak that only a hundred-cycle test
  finds.
 *>
-fn void free_nodes(Asset* asset) @local
+fn void free_nodes(Gpu* gpu, Asset* asset) @local
 {
 	foreach (&node : asset.nodes)
 	{
@@ -3592,7 +3652,17 @@ fn void free_nodes(Asset* asset) @local
 	asset.skins.free();
 	asset.skins = { };
 
-	if (asset.poses.buffer != null) asset.poses.free();
+	if (asset.poses.buffer != null)
+	{
+		if (gpu != null)
+		{
+			gpu.retire_memory(asset.poses);
+		}
+		else
+		{
+			asset.poses.free();
+		}
+	}
 	asset.poses = { };
 	asset.baked.free();
 	asset.baked = { };

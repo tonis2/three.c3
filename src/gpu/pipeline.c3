@@ -1263,6 +1263,16 @@ const PipelineState LINE_STATE = {
 };
 
 <*
+ Depth-tested lines (grids, scene wireframes): hidden behind solid geometry,
+ writing no depth so coplanar lines never occlude each other.
+*>
+const PipelineState LINE_DEPTH_STATE = {
+	.topology = PRIMITIVE_TOPOLOGY_LINE_LIST,
+	.depth_test = true,
+	.depth_write = false,
+};
+
+<*
  What a transparent material draws with: solid triangles that blend over what is
  behind them, depth *tested* but not *written*.
 

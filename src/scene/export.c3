@@ -1072,7 +1072,7 @@ fn int? Exporter.walk(&self, NodeId id)
 	// The two exclusions, and both are the same rule: the file is what the frame
 	// shows. A helper is drawn over the scene rather than in it, and a subtree that
 	// is switched off is not being looked at.
-	if (node.material == LINE_MATERIAL || !node.visible)
+	if (is_line_material(node.material) || !node.visible)
 	{
 		self.report.skipped++;
 		return -1;
@@ -1228,7 +1228,7 @@ fn Node* Exporter.collapsible(&self, NodeId id)
 {
 	Node* node = self.scene.node(id);
 	if (node == null) return null;
-	if (node.material == LINE_MATERIAL || !node.visible) return null;
+	if (is_line_material(node.material) || !node.visible) return null;
 	if (self.external_ref_of(id).len > 0) return null;
 	if (node.children.len() > 0) return null;
 	if (!node.asset.is_set()) return null;
@@ -1670,7 +1670,7 @@ fn void? Exporter.gather(
 	Node* node = self.scene.node(id);
 	if (node == null) return;
 
-	if (node.material == LINE_MATERIAL || !node.visible)
+	if (is_line_material(node.material) || !node.visible)
 	{
 		self.report.skipped++;
 		return;
