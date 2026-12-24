@@ -778,3 +778,61 @@ fn void depth_tested_line_material_sorts_between_opaque_and_transparent() @test
 		"expected opaque < depth < glass < overlay, got %d < %d < %d < %d",
 		opaque_at, depth_at, glass_at, overlay_at);
 }
+
+<*
+ A depth-tested wireframe stays crisp across its own coplanar front faces
+ while remaining occluded behind an opaque cube in front of it.
+*>
+fn void depth_tested_wireframe_stays_visible_on_front_and_hidden_behind() @test
+{
+	three::Renderer* renderer = device::borrow(200, 150);
+	defer device::release();
+
+	three::Assets* assets = &renderer.pass.assets;
+	three::Scene* scene = renderer.pass.scene;
+	renderer.clear = { 0.02, 0.02, 0.02, 1.0 };
+
+	three::AssetId box_asset = assets.primitive(&renderer.gpu, three::box_shape(1, 1, 1))!!;
+	three::NodeId front_box = scene.add_mesh(box_asset, 0);
+	scene.set_position(front_box, { 0.0, 0.0, 0.0 });
+	scene.set_rotation(front_box, { 0.35, 0.6, 0.0 });
+	scene.set_color(front_box, { 0.6, 0.6, 0.6, 1.0 });
+
+	// Place a smaller cube behind the front occluder with a red depth-tested wireframe.
+	three::NodeId back_box = scene.add_mesh(box_asset, 0);
+	scene.set_position(back_box, { 0.0, 0.0, -3.0 });
+	scene.set_scale(back_box, { 0.5, 0.5, 0.5 });
+	scene.set_color(back_box, { 0.2, 0.2, 0.2, 1.0 });
+
+	renderer.pass.camera = three::default_camera();
+	renderer.pass.camera.target = { 0, 0, 0 };
+	renderer.pass.camera.yaw = 0;
+	renderer.pass.camera.pitch = 0;
+	renderer.pass.camera.distance = 4.0;
+	renderer.pass.derive_camera_planes();
+
+	// Upload meshes before generating their wireframe assets.
+	image::Image warmup = renderer.capture()!!;
+	warmup.free();
+
+	three::AssetId wire_asset = assets.wireframe(&renderer.gpu, box_asset, 0)!!;
+	three::NodeId front_wire = scene.add_mesh(wire_asset, 0, front_box);
+	scene.set_material(front_wire, three::LINE_MATERIAL_DEPTH);
+	scene.set_color(front_wire, { 1.0, 0.0, 0.0, 1.0 });
+
+	three::NodeId back_wire = scene.add_mesh(wire_asset, 0, back_box);
+	scene.set_material(back_wire, three::LINE_MATERIAL_DEPTH);
+	scene.set_color(back_wire, { 1.0, 0.0, 0.0, 1.0 });
+
+	image::Image front_shot = renderer.capture()!!;
+	defer front_shot.free();
+	uint front_red = red_pixels_in(&front_shot, 40, 20, 160, 130);
+	test::@check(front_red > 40, "depth-tested wireframe should draw visible front edges without z-fighting dropout, got %d px", front_red);
+
+	// Hide front wireframe and ensure the occluded rear wireframe draws 0 red pixels through front_box.
+	scene.set_visible(front_wire, false);
+	image::Image back_shot = renderer.capture()!!;
+	defer back_shot.free();
+	uint hidden_red = red_pixels_in(&back_shot, 85, 60, 115, 90);
+	test::@check(hidden_red == 0, "depth-tested rear wireframe should be hidden behind the front cube, got %d red px", hidden_red);
+}

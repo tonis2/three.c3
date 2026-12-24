@@ -38,6 +38,11 @@ struct VertexIn
 // Fields that are the same for every view keep reading `push.frame[0]`.
 private uint frame_view;
 
+// Pulls depth-tested lines (`LINE_DEPTH_STATE`) slightly towards the eye in
+// clip space so wireframes over coplanar surfaces stay solid without z-fighting.
+// Constant-folded out for triangle pipelines and overlay `LINE_STATE`.
+const bool LINE_DEPTH_BIAS @spec(123) = false;
+
 // `VertexOutput` is emitted by `mesh_def` ahead of `material.shady` so `color`
 // is `@flat` when the material has no vertex body and interpolated when it does.
 
@@ -190,6 +195,13 @@ fn void mesh_vertex(VertexIn input, out VertexOutput output)
 	else
 	{
 		output.sv_position = push.frame[frame_view].view_projection * world;
+		if (LINE_DEPTH_BIAS)
+		{
+			// Linear homogeneous clip-space transform z' = z - k * (w - z) pulls depth
+			// toward the eye by a constant relative fraction (~0.15%) across the frustum
+			// without distorting perspective interpolation or near-plane clipping.
+			output.sv_position.z -= (output.sv_position.w - output.sv_position.z) * 0.0015;
+		}
 	}
 	output.world = world.xyz;
 	output.sun_shadow = float4(0.0, 0.0, 0.0, 1.0);

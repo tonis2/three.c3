@@ -1165,6 +1165,8 @@ const uint SCENE_TONE_SPEC_ID = 120;
 const uint ALPHA_COVERAGE_SPEC_ID = 121;
 // `SURFACE_MATERIAL_ANIM`'s, from `SKIP_MATERIAL_ANIM`.
 const uint MATERIAL_ANIM_SPEC_ID = 122;
+// `LINE_DEPTH_BIAS`'s, pulling depth-tested lines toward the eye in clip space.
+const uint LINE_DEPTH_BIAS_SPEC_ID = 123;
 
 // What a frame may leave out of the mesh shader. A mobile GPU pays in registers
 // for every branch a shader has, taken or not, so a scene without any area
@@ -1809,9 +1811,11 @@ fn MeshPipeline? MeshPipeline.init(
 
 	vk::PipelineShaderStageCreateInfo[2] stages = draw_stages(module_handle);
 	// Each feature constant on unless its bit is set, then the tone, coverage,
-	// and per-instance material animation. A module without them ignores the entries.
-	uint[SHADER_FEATURES + 3] kept;
-	vk::SpecializationMapEntry[SHADER_FEATURES + 3] entries;
+	// per-instance material animation, and depth-tested line clip-space bias.
+	// A module without them ignores the entries.
+	bool line_depth_bias = state.topology == PRIMITIVE_TOPOLOGY_LINE_LIST && state.depth_test;
+	uint[SHADER_FEATURES + 4] kept;
+	vk::SpecializationMapEntry[SHADER_FEATURES + 4] entries;
 	foreach (i, &entry : entries[:SHADER_FEATURES])
 	{
 		kept[i] = (state.skip_features & (1u << i)) == 0 ? 1 : 0;
@@ -1826,13 +1830,16 @@ fn MeshPipeline? MeshPipeline.init(
 	kept[SHADER_FEATURES + 2] = (state.skip_features & SKIP_MATERIAL_ANIM) == 0 ? 1 : 0;
 	entries[SHADER_FEATURES + 2] = { .constantID = MATERIAL_ANIM_SPEC_ID,
 		.offset = (uint)((SHADER_FEATURES + 2) * uint::size), .size = uint::size };
+	kept[SHADER_FEATURES + 3] = line_depth_bias ? 1 : 0;
+	entries[SHADER_FEATURES + 3] = { .constantID = LINE_DEPTH_BIAS_SPEC_ID,
+		.offset = (uint)((SHADER_FEATURES + 3) * uint::size), .size = uint::size };
 	vk::SpecializationInfo lights = {
 		.mapEntryCount = entries.len,
 		.pMapEntries = &entries[0],
 		.dataSize = kept.len * uint::size,
 		.pData = &kept[0],
 	};
-	if (state.skip_features != 0 || state.tone != LINEAR || state.coverage)
+	if (state.skip_features != 0 || state.tone != LINEAR || state.coverage || line_depth_bias)
 	{
 		stages[0].pSpecializationInfo = &lights;
 		stages[1].pSpecializationInfo = &lights;
