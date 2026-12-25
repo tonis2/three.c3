@@ -2193,11 +2193,25 @@ fn void MeshPass.record_ambient_occlusion(&self, vk::CommandBuffer cmd)
 		self.record_casters(cmd, CASTERS_VISIBLE, plain: &ao.eyes_pipeline, cutout: cutout,
 			plain_rigid: &ao.eyes_rigid_pipeline, cutout_rigid: cutout_rigid, view_cameras: true);
 		ao.end(cmd);
-		// Then each eye's layer on its own.
+		// Then each eye's layer on its own, followed by the separable blur.
 		self.@each_view(; uint index, vk::Rect2D rect, Matrix4f view_projection)
 		{
 			ao.begin_result(cmd, index);
 			ao.draw_view(cmd, rect, view_projection);
+			ao.end_result(cmd);
+		};
+		ao.transition_blur(cmd, AoBlurAxis.HORIZONTAL);
+		self.@each_view(; uint index, vk::Rect2D rect, Matrix4f view_projection)
+		{
+			ao.begin_blur(cmd, index, AoBlurAxis.HORIZONTAL);
+			ao.draw_blur_view(cmd, rect, view_projection, AoBlurAxis.HORIZONTAL);
+			ao.end_result(cmd);
+		};
+		ao.transition_blur(cmd, AoBlurAxis.VERTICAL);
+		self.@each_view(; uint index, vk::Rect2D rect, Matrix4f view_projection)
+		{
+			ao.begin_blur(cmd, index, AoBlurAxis.VERTICAL);
+			ao.draw_blur_view(cmd, rect, view_projection, AoBlurAxis.VERTICAL);
 			ao.end_result(cmd);
 		};
 		ao.finish(cmd);
@@ -2213,6 +2227,20 @@ fn void MeshPass.record_ambient_occlusion(&self, vk::CommandBuffer cmd)
 	self.@each_view(; uint index, vk::Rect2D rect, Matrix4f view_projection)
 	{
 		ao.draw_view(cmd, rect, view_projection);
+	};
+	ao.end_result(cmd);
+	ao.transition_blur(cmd, AoBlurAxis.HORIZONTAL);
+	ao.begin_blur(cmd, 0, AoBlurAxis.HORIZONTAL);
+	self.@each_view(; uint index, vk::Rect2D rect, Matrix4f view_projection)
+	{
+		ao.draw_blur_view(cmd, rect, view_projection, AoBlurAxis.HORIZONTAL);
+	};
+	ao.end_result(cmd);
+	ao.transition_blur(cmd, AoBlurAxis.VERTICAL);
+	ao.begin_blur(cmd, 0, AoBlurAxis.VERTICAL);
+	self.@each_view(; uint index, vk::Rect2D rect, Matrix4f view_projection)
+	{
+		ao.draw_blur_view(cmd, rect, view_projection, AoBlurAxis.VERTICAL);
 	};
 	ao.end_result(cmd);
 	ao.finish(cmd);

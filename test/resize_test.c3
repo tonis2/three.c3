@@ -72,7 +72,8 @@ fn void the_swapchain_survives_awkward_sizes_minimise_and_restore() @test
 	)!!;
 	defer surface.free(instance);
 
-	three::Renderer renderer;
+	three::Renderer* renderer = mem::new(three::Renderer);
+	defer free(renderer);
 	renderer.init(instance, surface, W, H, validate: true)!!;
 	defer renderer.free();
 
@@ -97,7 +98,7 @@ fn void the_swapchain_survives_awkward_sizes_minimise_and_restore() @test
 	foreach (size : sizes)
 	{
 		window.set_size(size[0], size[1]);
-		pump(&renderer, &window, 20);
+		pump(renderer, &window, 20);
 
 		vk::Extent2D now = renderer.viewer.extent;
 		if (now.width != previous.width || now.height != previous.height) changes++;
@@ -113,13 +114,13 @@ fn void the_swapchain_survives_awkward_sizes_minimise_and_restore() @test
 	{
 		window.set_size(700 + i * 12, 450 + i * 8);
 		window.poll();
-		three::want_surface(&renderer, &window);
+		three::want_surface(renderer, &window);
 		if (renderer.frame()!!) presented++;
 	}
 	test::@check(presented >= 6, "live resizing starved presentation: only %d of 12 frames", presented);
 
 	$if env::LINUX:
-		check_wayland_corner_drag(&renderer, &window);
+		check_wayland_corner_drag(renderer, &window);
 	$endif
 
 	// Minimised, the surface reports a zero extent and there is nothing to
@@ -131,9 +132,9 @@ fn void the_swapchain_survives_awkward_sizes_minimise_and_restore() @test
 	// frames after this are the minimised case running twice, which is a
 	// weaker check rather than a broken one.
 	window.set_minimized(true);
-	pump(&renderer, &window, 30);
+	pump(renderer, &window, 30);
 	window.set_minimized(false);
-	pump(&renderer, &window, 30);
+	pump(renderer, &window, 30);
 
 	if (renderer.gpu.validation)
 	{

@@ -1,0 +1,126 @@
+// Separable plane-aware bilateral blur for the half-resolution ambient occlusion
+// pass. Smooths rotated spiral noise across continuous surfaces while clamping
+// against view bounds and rejecting neighbours off the local tangent plane.
+
+struct VertexIn
+{
+	uint vid @builtin(vertex_index);
+}
+
+struct VertexOutput
+{
+	float4 sv_position @position;
+}
+
+Sampler2D occlusion_source @set(0) @binding(0);
+Sampler2D occlusion_depth @set(0) @binding(1);
+
+fn VertexOutput vertexMain(VertexIn input) @vertex
+{
+	VertexOutput output;
+	float2 uv = float2(float((input.vid << 1) & 2u), float(input.vid & 2u));
+	output.sv_position = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+	return output;
+}
+
+fn float ao_at(float2 texel)
+{
+	return occlusion_source.SampleLevel(texel / push.target.zw, 0.0).r;
+}
+
+fn float depth_at(float2 texel)
+{
+	return occlusion_depth.SampleLevel(texel / push.target.zw, 0.0).r;
+}
+
+fn bool inside_bounds(float2 t, float2 lo, float2 hi)
+{
+	return t.x >= lo.x && t.y >= lo.y && t.x <= hi.x && t.y <= hi.y;
+}
+
+fn float4 fragmentMain(VertexOutput input) @fragment
+{
+	float4 view = push.view_rect;
+	float2 step_dir = push.direction.xy;
+	float radius = push.direction.z;
+	float2 texel = input.sv_position.xy;
+
+	float center_depth = depth_at(texel);
+	if (center_depth >= 0.999999) return float4(1.0, 1.0, 1.0, 1.0);
+
+	float2 view_min_t = view.xy * 0.5 + 0.5;
+	float2 view_max_t = (view.xy + view.zw) * 0.5 - 0.5;
+
+	float4x4 inverse = push.inverse_view_projection;
+	float4 corner = inverse[3] - inverse[0] + inverse[1];
+	float4 step_x = inverse[0] * 2.0;
+	float4 step_y = inverse[1] * -2.0;
+	float4 deep = inverse[2];
+
+	float2 center_uv = (texel * 2.0 - view.xy) / view.zw;
+	float4 center_w = corner + step_x * center_uv.x + step_y * center_uv.y + deep * center_depth;
+	if (abs(center_w.w) <= 1e-6)
+	{
+		float fallback = ao_at(texel);
+		return float4(fallback, fallback, fallback, 1.0);
+	}
+	float3 center_pos = center_w.xyz / center_w.w;
+
+	// Local 3D slope along the blur axis so sloped flat surfaces keep full weight.
+	float2 prev_t = texel - step_dir;
+	float2 next_t = texel + step_dir;
+	bool has_prev = inside_bounds(prev_t, view_min_t, view_max_t);
+	bool has_next = inside_bounds(next_t, view_min_t, view_max_t);
+	float prev_d = has_prev ? depth_at(prev_t) : 1.0;
+	float next_d = has_next ? depth_at(next_t) : 1.0;
+	has_prev = has_prev && prev_d < 0.999999;
+	has_next = has_next && next_d < 0.999999;
+
+	float3 slope_vec = float3(0.0, 0.0, 0.0);
+	if (has_prev || has_next)
+	{
+		bool use_next = has_next && (!has_prev || abs(next_d - center_depth) < abs(prev_d - center_depth));
+		float2 nb_t = use_next ? next_t : prev_t;
+		float nb_d = use_next ? next_d : prev_d;
+		float2 nb_uv = (nb_t * 2.0 - view.xy) / view.zw;
+		float4 nb_w = corner + step_x * nb_uv.x + step_y * nb_uv.y + deep * nb_d;
+		if (abs(nb_w.w) > 1e-6)
+		{
+			float3 nb_pos = nb_w.xyz / nb_w.w;
+			float3 delta = use_next ? nb_pos - center_pos : center_pos - nb_pos;
+			float max_slope = radius * 0.5;
+			if (dot(delta, delta) <= max_slope * max_slope) slope_vec = delta;
+		}
+	}
+
+	const float spatial[4] = { 1.0, 0.85, 0.54, 0.25 };
+	float sigma = max(radius * 0.22, 0.035);
+	float inv_2sigma2 = 0.5 / (sigma * sigma);
+	float max_raw = max(radius * 1.5, 0.25);
+	float max_raw_sq = max_raw * max_raw;
+
+	float sum = ao_at(texel);
+	float w_sum = 1.0;
+	for (int k = -3; k <= 3; k++)
+	{
+		if (k == 0) continue;
+		float2 sample_texel = texel + step_dir * float(k);
+		if (!inside_bounds(sample_texel, view_min_t, view_max_t)) continue;
+		float sample_depth = depth_at(sample_texel);
+		if (sample_depth >= 0.999999) continue;
+		float2 sample_uv = (sample_texel * 2.0 - view.xy) / view.zw;
+		float4 sample_w = corner + step_x * sample_uv.x + step_y * sample_uv.y + deep * sample_depth;
+		if (abs(sample_w.w) <= 1e-6) continue;
+		float3 sample_pos = sample_w.xyz / sample_w.w;
+		float3 raw_diff = sample_pos - center_pos;
+		if (dot(raw_diff, raw_diff) > max_raw_sq) continue;
+		float3 plane_diff = sample_pos - (center_pos + slope_vec * float(k));
+		float w_depth = exp(-dot(plane_diff, plane_diff) * inv_2sigma2);
+		int ak = k < 0 ? -k : k;
+		float w = spatial[ak] * w_depth;
+		sum += ao_at(sample_texel) * w;
+		w_sum += w;
+	}
+	float blurred = sum / w_sum;
+	return float4(blurred, blurred, blurred, 1.0);
+}

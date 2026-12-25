@@ -78,6 +78,8 @@ enum ShaderPass : char
 	POST_COMPUTE,
 	// The half-resolution ambient occlusion the mesh shader reads.
 	AMBIENT_OCCLUSION,
+	// Separable plane-aware bilateral blur for ambient occlusion.
+	AMBIENT_OCCLUSION_BLUR,
 }
 
 <*
@@ -148,5 +150,7 @@ fn ShaderModule? compile_shader(
 			return compile_shady_cached(post_compute_def(body, uniforms, textures, images), PostPush, compiled, specs);
 		case ShaderPass.AMBIENT_OCCLUSION:
 			return compile_shady_cached(ambient_occlusion_def(), AoPush, compiled, specs);
+		case ShaderPass.AMBIENT_OCCLUSION_BLUR:
+			return compile_shady_cached(ambient_occlusion_blur_def(), AoBlurPush, compiled, specs);
 	}
 }

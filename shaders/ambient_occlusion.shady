@@ -45,22 +45,30 @@ fn float3 point_at(float2 texel, float depth)
 	return unproject((texel * 2.0 - view.xy) / view.zw, depth);
 }
 
-// One axis of the surface's slope: towards whichever neighbour is nearer in
-// depth, so a texel on an edge is not bent towards what is behind it, and never
-// across the edge of the view.
-fn float3 slope(float2 texel, float2 step_by, float depth, float3 position, float low, float high, float at)
+fn bool inside_bounds(float2 t, float2 lo, float2 hi)
 {
-	float before = depth_at(texel - step_by);
-	float after = depth_at(texel + step_by);
-	bool use_after = abs(after - depth) < abs(before - depth);
-	if (at - 2.0 < low) use_after = true;
-	if (at + 2.0 > high) use_after = false;
-	return use_after ? point_at(texel + step_by, after) - position : position - point_at(texel - step_by, before);
+	return t.x >= lo.x && t.y >= lo.y && t.x <= hi.x && t.y <= hi.y;
 }
 
-// How much of the sky a point sees: twelve taps in screen space - the four
-// axes and the eight diagonals - each counted as blocking when it is in front
-// of the surface and nearer than the contact radius `settings.y`.
+// One axis of the surface's slope: towards whichever valid neighbour is nearer
+// in depth, ignoring sky texels and view borders so edges do not tilt normals.
+fn float3 slope(float2 texel, float2 step_by, float depth, float3 position, float2 view_min_t, float2 view_max_t)
+{
+	float2 prev_t = texel - step_by;
+	float2 next_t = texel + step_by;
+	bool has_prev = inside_bounds(prev_t, view_min_t, view_max_t);
+	bool has_next = inside_bounds(next_t, view_min_t, view_max_t);
+	float before = has_prev ? depth_at(prev_t) : 1.0;
+	float after = has_next ? depth_at(next_t) : 1.0;
+	has_prev = has_prev && before < 0.999999;
+	has_next = has_next && after < 0.999999;
+	if (!has_prev && !has_next) return float3(0.0, 0.0, 0.0);
+	bool use_after = has_next && (!has_prev || abs(after - depth) < abs(before - depth));
+	return use_after ? point_at(next_t, after) - position : position - point_at(prev_t, before);
+}
+
+// How much of the sky a point sees: sixteen taps along a per-pixel rotated
+// golden-angle spiral with smooth angular elevation and radial falloff.
 fn float4 fragmentMain(VertexOutput input) @fragment
 {
 	float4 settings = push.settings;
@@ -73,25 +81,41 @@ fn float4 fragmentMain(VertexOutput input) @fragment
 	float2 uv = (pixel - view.xy) / view.zw;
 	float3 position = unproject(uv, depth);
 
-	float3 across = slope(texel, float2(1.0, 0.0), depth, position, view.x, view.x + view.z, pixel.x);
-	float3 down = slope(texel, float2(0.0, 1.0), depth, position, view.y, view.y + view.w, pixel.y);
-	float3 facing = normalize(cross(across, down));
+	float2 view_min_t = view.xy * 0.5 + 0.5;
+	float2 view_max_t = (view.xy + view.zw) * 0.5 - 0.5;
+
+	float3 across = slope(texel, float2(1.0, 0.0), depth, position, view_min_t, view_max_t);
+	float3 down = slope(texel, float2(0.0, 1.0), depth, position, view_min_t, view_max_t);
+	float3 raw_normal = cross(across, down);
+	float nlen_sq = dot(raw_normal, raw_normal);
+	if (nlen_sq <= 1e-12) return float4(1.0, 1.0, 1.0, 1.0);
+	float3 facing = raw_normal * rsqrt(nlen_sq);
 	// Towards the eye, whichever way the cross product came out.
 	if (dot(facing, position - unproject(uv, 0.0)) > 0.0) facing = -facing;
 
-	// The radius across the screen at this depth: a pixel's step unprojected at
-	// the same device depth moves the point along the view plane only.
+	// The radius across the screen at this depth, clamped in pixels while keeping
+	// aspect ratio so close-up occluders never scatter taps into ghost copies.
 	float2 pixel_uv = float2(1.0) / view.zw;
 	float reach_x = settings.y / max(length(unproject(uv + float2(pixel_uv.x, 0.0), depth) - position), 1e-6);
 	float reach_y = settings.y / max(length(unproject(uv + float2(0.0, pixel_uv.y), depth) - position), 1e-6);
+	float max_reach = max(reach_x, reach_y);
+	if (max_reach < 2.0) return float4(1.0, 1.0, 1.0, 1.0);
+	float cap_px = clamp(min(view.z, view.w) * 0.14, 24.0, 144.0);
+	if (max_reach > cap_px)
+	{
+		float scale = cap_px / max_reach;
+		reach_x *= scale;
+		reach_y *= scale;
+	}
 	float2 axis_x = float2(pixel_uv.x * reach_x, 0.0);
 	float2 axis_y = float2(0.0, pixel_uv.y * reach_y);
 
-	const float2 taps[12] = {
-		float2(0.25, 0.0), float2(0.0, 0.25), float2(-0.25, 0.0), float2(0.0, -0.25),
-		float2(0.424, 0.424), float2(-0.424, 0.424), float2(-0.424, -0.424), float2(0.424, -0.424),
-		float2(1.0, 0.0), float2(0.0, 1.0), float2(-1.0, 0.0), float2(0.0, -1.0)
-	};
+	// View-local interleaved gradient noise so split-screen stereo halves match.
+	float2 local = floor(texel - view.xy * 0.5);
+	float noise = frac(52.9829189 * frac(dot(local, float2(0.06711056, 0.00583715))));
+	float angle0 = noise * 6.28318530718;
+	float radial_jitter = frac(noise * 13.731 + 0.5);
+
 	// A tap's world point is `inverse * (2at.x - 1, 1 - 2at.y, depth, 1)`, written
 	// out as a sum of the matrix's columns: four multiply-adds a tap.
 	float4x4 inverse = push.inverse_view_projection;
@@ -99,25 +123,40 @@ fn float4 fragmentMain(VertexOutput input) @fragment
 	float4 step_x = inverse[0] * 2.0;
 	float4 step_y = inverse[1] * -2.0;
 	float4 deep = inverse[2];
+	float radius_sq = settings.y * settings.y;
 	float inverse_radius = 1.0 / settings.y;
 	float blocked = 0.0;
-	for (uint i = 0; i < 12; i++)
+	for (uint i = 0; i < 16; i++)
 	{
-		float2 at = uv + axis_x * taps[i].x + axis_y * taps[i].y;
+		float theta = angle0 + float(i) * 2.39996323;
+		float r = 0.06 + 0.94 * ((float(i) + radial_jitter) / 16.0);
+		float2 offset = float2(cos(theta), sin(theta)) * r;
+		float2 at = uv + axis_x * offset.x + axis_y * offset.y;
 		if (any(at <= float2(0.0)) || any(at >= float2(1.0))) continue;
-		// Onto the centre of the texel it reads, so the point rebuilt is the one
-		// that depth belongs to and a plane does not occlude itself.
+		// Snap onto the centre of the texel read so the rebuilt point belongs to
+		// that depth sample and stays inside this view's bounds.
 		float2 tap_texel = floor((view.xy + at * view.zw) * 0.5) + 0.5;
+		if (!inside_bounds(tap_texel, view_min_t, view_max_t)) continue;
+		if (abs(tap_texel.x - texel.x) < 0.25 && abs(tap_texel.y - texel.y) < 0.25) continue;
 		at = (tap_texel * 2.0 - view.xy) / view.zw;
 		float tap_depth = depth_at(tap_texel);
 		if (tap_depth >= 0.999999) continue;
 		float4 world = corner + step_x * at.x + step_y * at.y + deep * tap_depth;
 		if (abs(world.w) <= 1e-6) continue;
 		float3 delta = world.xyz / world.w - position;
-		float distance = length(delta);
-		if (distance > settings.y || distance <= 1e-5) continue;
-		blocked += step(settings.z, dot(facing, delta)) * (1.0 - distance * inverse_radius);
+		float dist_sq = dot(delta, delta);
+		if (dist_sq >= radius_sq || dist_sq <= 1e-8) continue;
+		float h = dot(facing, delta) - settings.z;
+		if (h <= 0.0) continue;
+		float dist = sqrt(dist_sq);
+		float cos_elev = h / dist;
+		// Smooth tangent-plane guard (~8.6 deg) avoids stripes on sloped planes and grazing edges.
+		float elev = saturate((cos_elev - 0.15) / 0.85);
+		float norm_d = dist * inverse_radius;
+		float falloff = 1.0 - norm_d * norm_d;
+		falloff = falloff * falloff;
+		blocked += elev * falloff;
 	}
-	float open = 1.0 - settings.x * blocked / 12.0;
+	float open = saturate(1.0 - settings.x * (2.2 * blocked / 16.0));
 	return float4(open, open, open, 1.0);
 }

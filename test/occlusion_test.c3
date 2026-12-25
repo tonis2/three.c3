@@ -554,3 +554,42 @@ fn void twelve_live_material_samplers_draw_and_keep_their_ambient_occlusion() @t
 			differing_rgb_bytes(&off, &on));
 	};
 }
+
+fn void sloped_plane_has_no_self_occlusion_and_allocates_blur() @test
+{
+	@with_js(; three::JsRuntime* run, three::Renderer* renderer)
+	{
+		three::RunResult built = run.run(`
+			const scene = new three.Scene();
+			scene.background = 0x101820;
+			three.light.intensity = 0;
+			three.light.ambient = 0.85;
+			const m = new three.MeshLambertMaterial({ color: 0xd0d0d0 });
+			const plane = new three.Mesh(new three.PlaneGeometry(10, 10), m);
+			plane.rotation.x = -0.95;
+			scene.add(plane);
+			three.camera.target.set(0, 0, 0);
+			three.camera.orbit(20, 28, 7);
+		`);
+		defer built.free();
+		test::@check(built.ok, "sloped plane scene built: %s", built.error);
+
+		image::Image off = renderer.capture()!!;
+		defer off.free();
+
+		three::RunResult enabled = run.run(`
+			three.light.occlusion = { enabled: true, radius: 0.6, intensity: 1.0, bias: 0.02 };
+		`);
+		defer enabled.free();
+		test::@check(enabled.ok, "AO enabled for sloped plane: %s", enabled.error);
+
+		image::Image on = renderer.capture()!!;
+		defer on.free();
+
+		three::AmbientOcclusion* ao = &renderer.pass.ambient_occlusion;
+		test::@check(ao.scratch.exists(), "AO bilateral blur scratch image was not allocated");
+		test::@check(ao.blur_pipeline.handle != null, "AO bilateral blur pipeline was not created");
+		test::@check(differing_rgb_bytes(&off, &on) == 0,
+			"sloped flat plane self-occluded by %d RGB bytes", differing_rgb_bytes(&off, &on));
+	};
+}
