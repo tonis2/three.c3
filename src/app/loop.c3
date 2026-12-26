@@ -467,6 +467,8 @@ fn void? live(
 	uint frames = 0,
 	uint every = 0,
 	String camera = "",
+	bool record = false,
+	String record_path = "",
 	JsSetup setup = null,
 	usz memory_limit = JS_MEMORY_LIMIT
 )
@@ -497,6 +499,9 @@ fn void? live(
 		play_frames(renderer, &runtime, frames, screenshot, every, camera)!;
 		return;
 	}
+
+	Recorder recorder;
+	defer recorder.close(renderer);
 
 	// Addressed by pointer from every tool, so it must not move while the server
 	// lives — which is why it is a local of the function that owns the loop rather
@@ -532,6 +537,11 @@ fn void? live(
 		// worse than no line, and this is the only place a person finds out that
 		// `--debug` is what turns them on.
 		if (debugging) io::printn("     shift+R reloads the script, escape quits");
+		if (record)
+		{
+			io::printfn("     F9 starts/stops recording (%s)",
+				record_path.len > 0 ? record_path : "recording-001.mp4");
+		}
 	}
 
 	// No `Controls` of its own: the runtime holds the one this loop drives, so that
@@ -600,6 +610,13 @@ fn void? live(
 			// walking the old one. This is the first moment it is not — see
 			// `JsRuntime.flush_ui`.
 			runtime.flush_ui();
+
+			if (record && wants_record(input))
+			{
+				input.pressed.clear(c3w::EventKey.F9);
+				input.down.clear(c3w::EventKey.F9);
+				recorder.toggle(renderer, record_path);
+			}
 		}
 
 		// Nothing to pump when there is no listener; a game alone still ticks.
@@ -681,7 +698,7 @@ fn void? live(
 			//   acted on at the top of the next iteration, which a sleep would
 			//   put off until the mouse moved.
 			quiet = presented && !runtime.is_animating() && !runtime.is_simulating() && !camera_moved && handled == 0
-				&& ui_idle && !runtime.quit_wanted && !runtime.reload_wanted;
+				&& ui_idle && !runtime.quit_wanted && !runtime.reload_wanted && !recorder.is_recording();
 
 			// A quiet loop is about to sleep in the kernel anyway, and holding it
 			// here first would only delay the event that wakes it.

@@ -344,6 +344,8 @@ struct Renderer
 	// Scene pixels rebuilt and preserved across submitted frames.
 	ulong scene_cache_pixels;
 	ulong scene_cache_reused;
+	// Active `--record` session, borrowed from the frame loop while recording.
+	Recorder* recorder;
 }
 
 <*
@@ -1167,6 +1169,7 @@ fn bool? Renderer.frame(&self, long* wait_ns = null)
 	vk::Semaphore acquired = self.frames.image_available[slot];
 
 	@timed(wait_ns) { fence.wait(self.gpu.handle)!; };
+	if (self.recorder != null) self.recorder.flush_slot(slot);
 
 	uint index;
 	vk::Result acquire;
@@ -1227,12 +1230,21 @@ fn bool? Renderer.frame(&self, long* wait_ns = null)
 		self.viewer.record_blit(cmd, &self.target, index);
 	}
 
+	bool recorded = false;
+	if (self.recorder != null)
+	{
+		vk::Image rec_src       = overlaid ? self.composite.color.image : self.target.color;
+		vk::Extent2D rec_extent = overlaid ? self.composite.extent : self.target.extent;
+		recorded = self.recorder.record_slot(cmd, rec_src, rec_extent, slot);
+	}
+
 	self.timer.end(cmd, slot);
 
 	vk::endCommandBuffer(cmd)!;
 
 	vk::Semaphore finished = self.frames.render_finished[index];
 	self.gpu.submit(cmd, fence, acquired, finished)!;
+	if (recorded && self.recorder != null) self.recorder.commit_slot(slot);
 
 	vk::PresentInfoKHR present = vk::presentInfoKHR().setWaitSemaphores({ finished })
 		.setSwapchains({ self.viewer.handle })

@@ -183,10 +183,12 @@ fn vk::Memory? Gpu.create_upload(&self, sz size, void* data = null)
 *>
 fn vk::Memory? Gpu.create_readback(&self, sz size)
 {
+	vk::MemoryPropertyFlags properties = MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	if (self.has_cached_dynamic_memory()) properties |= MEMORY_PROPERTY_HOST_CACHED_BIT;
 	return vk::new_buffer(
 		&self.allocator,
 		usage: BUFFER_USAGE_TRANSFER_DST_BIT,
-		properties: MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		properties: properties,
 		data_size: size,
 	);
 }

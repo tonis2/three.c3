@@ -125,6 +125,9 @@ struct Options
 	*>
 	String cache_dir;
 	bool cache_dir_set;
+	// `--record [path]`: enables F9 live video capture when a window is open.
+	bool record;
+	String record_path;
 	bool help;
 	// `--quest [scale]`: draw like a Quest 3 eye at this share of its recommended
 	// size (`Renderer.draw_like_quest`). 0 draws at the window's own resolution.
@@ -394,6 +397,10 @@ fn void? run(Options opts)
 	}
 	c3w::Window* window = engine.viewer();
 	bool windowed = engine.windowed;
+	if (opts.record && !windowed)
+	{
+		io::printn("three: --record requires a window (ignored under --headless)");
+	}
 
 	String[] scripts = opts.scripts();
 	if (scripts.len == 0)
@@ -435,7 +442,9 @@ fn void? run(Options opts)
 			screenshot: opts.screenshot,
 			frames: opts.frames,
 			every: opts.every,
-			camera: opts.camera
+			camera: opts.camera,
+			record: opts.record && windowed,
+			record_path: opts.record_path
 		)!;
 		return;
 	}
@@ -474,11 +483,18 @@ fn void? run(Options opts)
 	InputTracker keyboard;
 	c3w::CursorShape shown;
 	Hover hover;
+	Recorder recorder;
+	defer recorder.close(renderer);
 	Clock since_start = clock::now();
 	long last_ns;
 	// Nothing but the mouse can change this window, so it sleeps between gestures —
 	// see `serve`, which has more to wait for and says why there.
 	bool quiet        = false;
+	if (opts.record)
+	{
+		io::printfn("     F9 starts/stops recording (%s)",
+			opts.record_path.len > 0 ? opts.record_path : "recording-001.mp4");
+	}
 
 	while (true)
 	{
@@ -494,10 +510,11 @@ fn void? run(Options opts)
 			quiet
 		);
 		if (poll.closed) break;
+		if (opts.record && wants_record(poll.input)) recorder.toggle(renderer, opts.record_path);
 
 		bool ui_idle   = renderer.ui.idle();
 		bool presented = renderer.frame()!;
-		quiet = presented && !poll.camera_moved && ui_idle;
+		quiet = presented && !poll.camera_moved && ui_idle && !recorder.is_recording();
 	}
 }
 

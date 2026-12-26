@@ -15,6 +15,7 @@
  --frames <n>          run n frames, then stop. Implies --headless
  --every <n>           with --frames, also shoot every n frames — see frame_path
  --camera <y,p,d>      yaw, pitch, distance, applied over whatever the script set
+ --record [path]       enable F9 live video recording via ffmpeg
  --quest [scale]       draw like a Quest 3 eye at a desk — see gpu/headset.c3
  --debug               validation layers, @debug_log, and the window's own chords
  --cache-dir <dir>     where compiled shaders are kept — see paths.c3
@@ -110,6 +111,12 @@ fn Options? parse_args(String[] args)
 			case "--camera":
 				if (i + 1 >= args.len) return MISSING_VALUE~;
 				opts.camera = args[++i];
+			case "--record":
+				opts.record = true;
+				if (i + 1 < args.len && !args[i + 1].starts_with("-"))
+				{
+					opts.record_path = args[++i];
+				}
 			case "--mcp":
 				// The port is optional, so a following argument is consumed only
 				// when it actually looks like one — otherwise `three --mcp
@@ -227,6 +234,7 @@ fn void usage()
 	io::printn("  --frames <n>          run n frames and stop — implies --headless");
 	io::printn("  --every <n>           with --frames, shoot every n frames: shot-%03d.png");
 	io::printn("  --camera <yaw,pitch,distance>   look from here, over whatever the script set");
+	io::printn("  --record [path]       enable F9 video recording via ffmpeg (recording-001.mp4)");
 	io::printn("  --quest [scale]       draw like a Quest 3 eye: its pixels per degree, 2x MSAA,");
 	io::printn("                        its passes; scale as debug.three.xr_scale (1.0)");
 	io::printn("  --vr                  render to a PCVR headset over OpenXR (PCVR profile)");
