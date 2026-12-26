@@ -3895,3 +3895,87 @@ fn void far_sun_cascade_shadows_distant_objects_and_keeps_static_cache() @test
 			"primary sun shadow stayed live after disabling far cascade");
 	};
 }
+
+<*
+ Static casters outside both the camera frustum and the near focus box on frame 1
+ must stay in the far cascade's cached static tile rather than baking empty.
+*>
+fn void far_sun_cascade_shadows_offscreen_static_casters_cached_on_frame_one() @test
+{
+	@with_js(; three::JsRuntime* run, three::Renderer* renderer)
+	{
+		three::RunResult built = run.run(`
+			const scene = new three.Scene(); three.scene = scene;
+			const ground = new three.Mesh(new three.PlaneGeometry(140, 140),
+				new three.MeshLambertMaterial({ color: 0xb0b0b0, castShadow: false }));
+			ground.rotation.x = -Math.PI / 2;
+			ground.static = true;
+			scene.add(ground);
+
+			const towerGeo = new three.BoxGeometry(4, 10, 4);
+			const mat = new three.MeshLambertMaterial({ color: 0xc0c0c0 });
+			const nearTower = new three.Mesh(towerGeo, mat);
+			nearTower.position.set(0, 5, 0);
+			nearTower.static = true;
+			scene.add(nearTower);
+
+			const farTower = new three.Mesh(towerGeo, mat);
+			farTower.position.set(50, 5, 0);
+			farTower.static = true;
+			scene.add(farTower);
+
+			three.light.set([0.7, 0.7, 0.0], 0.1);
+			three.light.shadow = {
+				enabled: true,
+				size: 512,
+				focus: { center: [0, 0, 0], radius: 8, stable: true },
+				far: { size: 512, blend: 0.15 },
+			};
+			// Frame 1 looks away from farTower so it is outside both camera and near focus.
+			three.camera.lookAt(-30, 0, 0);
+			three.camera.orbit(0, 45, 12);
+		`);
+		defer built.free();
+		test::@check(built.ok, "offscreen far cascade scene built: %s", built.error);
+
+		renderer.capture()!!.free();
+		uint far_at = renderer.pass.shadow_view_set.find({
+			three::shadow_identity(renderer.pass.lighting.lights[0], 0), 1, three::ShadowViewKind.DIRECTIONAL
+		});
+		test::@check(far_at != three::SHADOW_VIEW_NONE, "far cascade view slot exists");
+		test::@check(renderer.pass.shadow_view_set.views[far_at].static_valid,
+			"far cascade cached static tile on frame 1");
+
+		// Frame 2 turns to the ground beside farTower while keeping the near focus at origin.
+		three::RunResult turn = run.run(`
+			three.camera.lookAt(45, 0, 0);
+			three.camera.orbit(0, 65, 14);
+		`);
+		defer turn.free();
+		test::@check(turn.ok, "turned camera toward distant ground: %s", turn.error);
+		image::Image with_far = renderer.capture()!!;
+		defer with_far.free();
+		test::@check(renderer.pass.shadow_view_set.views[far_at].static_valid,
+			"far cascade stayed cached when camera turned");
+		test::@check(renderer.pass.shadows.static_draws == 0,
+			"turning camera reused frame 1 far cache (0 static draws), got %d",
+			renderer.pass.shadows.static_draws);
+
+		three::RunResult off = run.run(`three.light.shadow.far = null;`);
+		defer off.free();
+		test::@check(off.ok, "disabled far cascade: %s", off.error);
+		image::Image without_far = renderer.capture()!!;
+		defer without_far.free();
+
+		uint darkened = 0;
+		for (uint y = 0; y < with_far.height; y++)
+		{
+			for (uint x = 0; x < with_far.width; x++)
+			{
+				if (luma_at(&without_far, x, y) > luma_at(&with_far, x, y) + 25) darkened++;
+			}
+		}
+		test::@check(darkened > 250,
+			"frame 1 cached far cascade darkened offscreen distant tower ground (%d pixels)", darkened);
+	};
+}

@@ -1351,7 +1351,9 @@ fn void? MeshPass.prepare(&self, Gpu* gpu, vk::CommandBuffer cmd, Target* target
 		}
 		// The fit above wrote `light_view_projection`, so the box the pass will
 		// rasterise into and the box the cull is against are the same box by
-		// construction rather than by two agreeing derivations.
+		// construction rather than by two agreeing derivations. When the whole-scene
+		// far sun cascade (`far_live`) or local point shadows are live, every caster
+		// in the scene must stay in the draw list so off-camera tiles do not bake empty.
 		Matrix4f[] extra_projections = alloc::new_array(tmem, Matrix4f, (sz)self.prepared_views.len());
 		foreach (i, view : self.prepared_views) extra_projections[i] = view.view_projection;
 		Vec3 eye = self.camera.eye();
@@ -1363,7 +1365,7 @@ fn void? MeshPass.prepare(&self, Gpu* gpu, vk::CommandBuffer cmd, Target* target
 			self.shadows.live ? &self.shadows.light_view_projection : null,
 			&reserve_instances,
 			&copies,
-			self.point_shadows.live,
+			self.point_shadows.live || self.shadows.far_live,
 			extra_projections,
 			casting,
 			camera_eye: &eye,
@@ -1376,6 +1378,7 @@ fn void? MeshPass.prepare(&self, Gpu* gpu, vk::CommandBuffer cmd, Target* target
 		// so here rather than letting `record_shadow` discover it is what keeps the
 		// frame block, the draw list and the pass agreeing about one field.
 		self.shadows.live = false;
+		self.shadows.far_live = false;
 		self.shadows.draws = 0;
 		self.prepass.live = false;
 		self.prepass.draws = 0;
