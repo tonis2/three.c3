@@ -326,11 +326,16 @@ fn void zoom_is_a_fraction_of_where_the_eye_already_is() @test
 
 	float started = camera.distance;
 
-	wheel(&controls, &camera, 100);
+	wheel(&controls, &camera, 1);
 	float near = camera.distance;
 	test::@check(near < started, "scrolling away from the user did not move in: %f", near);
+	test::@check(
+		near < started * 0.92f && near > started * 0.75f,
+		"one notch moved distance from %f to %f",
+		started, near
+	);
 
-	wheel(&controls, &camera, -100);
+	wheel(&controls, &camera, -1);
 	test::@check(
 		close(camera.distance, started, 0.0001),
 		"a notch out did not undo a notch in: %f became %f",
@@ -340,7 +345,7 @@ fn void zoom_is_a_fraction_of_where_the_eye_already_is() @test
 	// Twice as far away, the same notch has to cover twice the ground, or the
 	// control is linear wearing an exponential's clothes.
 	camera.distance = started * 2.0f;
-	wheel(&controls, &camera, 100);
+	wheel(&controls, &camera, 1);
 	test::@check(
 		close(started * 2.0f - camera.distance, (started - near) * 2.0f, 0.001),
 		"the same notch moved %f at twice the distance, not %f",

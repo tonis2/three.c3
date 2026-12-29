@@ -88,7 +88,7 @@ struct Controls
 	float pitch_velocity;
 
 	float orbit_degrees_per_point;
-	float zoom_per_scroll_point;
+	float zoom_per_scroll_notch;
 	// Distance may not reach zero: the eye would be inside the target, the view
 	// matrix degenerates, and there is no scroll direction that gets back out.
 	float min_distance;
@@ -103,7 +103,7 @@ const Controls DEFAULT_CONTROLS = { // On, and on is the only sane default: a wi
 // one somebody asked for rather than the one they got by not asking.
 	.enabled = true,
 	.orbit_degrees_per_point = 0.4,
-	.zoom_per_scroll_point = 0.01,
+	.zoom_per_scroll_notch = 0.15,
 	.min_distance = 0.01, // Short. A hard flick is around 0.6 degrees per millisecond, and this buys
 	// it another thirty-odd degrees over a third of a second — enough to read as
 	// weight rather than as a camera that will not settle. Most drags end slowly
@@ -276,7 +276,7 @@ fn bool Controls.apply(&self, Camera* camera, PointerState pointer, float viewpo
 		// through the model when it is close — because what a person means by
 		// "closer" is a fraction of where they are, not a number of metres.
 		camera.distance = math::max(
-			camera.distance * math::exp(-pointer.scroll * self.zoom_per_scroll_point),
+			camera.distance * math::exp(-pointer.scroll * self.zoom_per_scroll_notch),
 			self.min_distance
 		);
 		moved = true;

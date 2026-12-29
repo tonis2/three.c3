@@ -31,6 +31,24 @@ import std::thread;
 import std::time;
 import c3w;
 import mcp;
+const float SCROLL_POINTS_PER_NOTCH = 15.0f;
+
+<*
+ Convert a window scroll delta to wheel notches.
+
+ Detented and high-resolution wheels already arrive in notches; precise
+ trackpad streams arrive in surface points (~15 points per notch).
+
+ @param raw : "Scroll delta from c3w::Window"
+ @param precise : "True when the delta came from a continuous trackpad"
+
+ @return "Scroll delta in wheel notches"
+*>
+fn float scroll_to_notches(float raw, bool precise)
+{
+	return precise ? raw / SCROLL_POINTS_PER_NOTCH : raw;
+}
+
 <*
  Hands the window's own size to the swapchain, in device pixels.
 
@@ -299,7 +317,9 @@ fn WindowFrame drive_window(
 	// the click wants a position in image pixels, and two readings of the same
 	// instant are two chances for them to disagree.
 	float[<2>] at = window.mouse_pos();
-	float scroll  = window.scroll();
+	bool scroll_precise = window.scroll_precise();
+	float scroll        = scroll_to_notches(window.scroll(), scroll_precise);
+	float scroll_x      = scroll_to_notches(window.scroll_x(), scroll_precise);
 	Cursor cursor = window_view(renderer, window)
 		.cursor(
 			at,
@@ -307,8 +327,7 @@ fn WindowFrame drive_window(
 			right: events.is_pressed(RIGHT_MOUSE),
 			middle: events.is_pressed(MIDDLE_MOUSE),
 			scroll: scroll,
-			scroll_x: window
-				.scroll_x(), // The platform's own movement, and whether it is the reading that
+			scroll_x: scroll_x, // The platform's own movement, and whether it is the reading that
 				// counts this frame — `three.input.pointerLock`. Asked of the window
 				// rather than of the runtime, because the runtime records what a
 				// script *wanted* and only the window knows whether the platform

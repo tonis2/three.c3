@@ -2414,3 +2414,11 @@ fn void a_script_can_ask_about_the_other_buttons_and_the_wheel() @test
 		test::@check(all == "[true,true,2,-1]", "all four, got '%s'", all);
 	};
 }
+
+fn void scroll_to_notches_normalizes_precise_trackpad_points() @test
+{
+	test::eq_approx(three::scroll_to_notches(1.0f, false), 1.0f, delta: 1e-5);
+	test::eq_approx(three::scroll_to_notches(-0.25f, false), -0.25f, delta: 1e-5);
+	test::eq_approx(three::scroll_to_notches(15.0f, true), 1.0f, delta: 1e-5);
+	test::eq_approx(three::scroll_to_notches(-7.5f, true), -0.5f, delta: 1e-5);
+}
