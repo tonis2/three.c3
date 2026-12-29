@@ -555,11 +555,14 @@ fn void? boot_world(JsRuntime* runtime, String[] scripts)
 
 	@pool()
 	{
-		runtime.set_base(folder_of(from_working_directory(scripts[0], tmem)!))!;
+		bool custom_root = runtime.modules.root.len > 0 && !runtime.modules.is_whole_disk();
+		if (!custom_root) runtime.set_base(folder_of(from_working_directory(scripts[0], tmem)!))!;
+		String prefix = custom_root ? string::tformat("%s/", runtime.modules.root) : "";
 		foreach (script : scripts)
 		{
 			String file = from_working_directory(script, tmem)!;
-			RunResult ran = runtime.run_module(file);
+			String specifier = custom_root && file.starts_with(prefix) ? file[prefix.len..] : file;
+			RunResult ran = runtime.run_module(specifier);
 			defer ran.free();
 			report_run(ran, script);
 		}
