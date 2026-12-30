@@ -38,6 +38,7 @@ const KINDS = new Set([
 	'button', 'checkbox', 'slider', 'select', 'tree', 'textfield',
 	'confirmDialog', 'menu', 'fileBrowser', 'dialog',
 	'nodeGraph', 'nodeCard', 'portRow', 'contextMenu',
+	'tooltip', 'dragFloat',
 ]);
 
 // The seven Painter primitives and a picture; `UI_OP_NAMES` on the host.
@@ -192,12 +193,18 @@ function normaliseOp(op, at) {
 			out.blur = num(op.blur, `${where} blur`);
 			break;
 		case 'image':
-			// { op: 'image', at, size, texture } — `texture` is what
+			// { op: 'image', at, size, texture, uv? } — `texture` is what
 			// `three.ui.texture` answered. The picture fills the box, so a
 			// caller keeps the aspect by choosing the size.
 			out.at = pair(op.at ?? op.pos, `${where} at`, [0, 0]);
 			out.to = pair(op.size, `${where} size`, [0, 0]);
 			out.texture = num(op.texture, `${where} texture`);
+			if (op.uv !== undefined && op.uv !== null) {
+				if (!Array.isArray(op.uv) || op.uv.length !== 4) {
+					throw new TypeError(`${where} uv wants [u0, v0, u1, v1]`);
+				}
+				out.uv = op.uv.map((v) => num(v, `${where} uv`));
+			}
 			delete out.color;
 			break;
 	}
@@ -214,7 +221,7 @@ function normaliseOps(ops, where) {
 // A node editor
 
 const SELECT_MODE = ['replace', 'add', 'toggle'];
-const GRAPH_TARGET = ['background', 'node', 'port', 'wire'];
+const GRAPH_TARGET = ['background', 'node', 'port', 'wire', 'group'];
 const GRAPH_COMMAND = ['delete', 'copy', 'cut', 'paste', 'duplicate', 'selectAll', 'undo', 'redo'];
 
 // The graph's three lists, by index: wires and cards name nodes and ports by
@@ -228,7 +235,7 @@ function normaliseGraphNodes(nodes, where) {
 		const out = {
 			pos: pair(n.pos ?? n.at, `${at} pos`, [0, 0]),
 			title: String(n.title ?? ''),
-			flags: (n.selected ? 1 : 0) | (n.error ? 2 : 0) | (n.running ? 4 : 0) | (n.muted ? 8 : 0),
+			flags: (n.selected ? 1 : 0) | (n.error ? 2 : 0) | (n.running ? 4 : 0) | (n.muted ? 8 : 0) | (n.collapsed ? 16 : 0),
 		};
 		put(out, 'width', n.width === undefined ? undefined : num(n.width, `${at} width`));
 		if (n.tag !== undefined && n.tag !== null) out.tag = String(n.tag);
@@ -265,6 +272,23 @@ function normaliseGraphWires(wires, where) {
 	});
 }
 
+function normaliseGraphGroups(groups, where) {
+	if (groups === undefined || groups === null) return [];
+	if (!Array.isArray(groups)) throw new TypeError(`${where} wants an array of groups`);
+	return groups.map((g, i) => {
+		const at = `${where}[${i}]`;
+		if (g === null || typeof g !== 'object') throw new TypeError(`${at} is { pos, size, title, ... }`);
+		const out = {
+			pos: pair(g.pos ?? g.at, `${at} pos`, [0, 0]),
+			size: pair(g.size, `${at} size`, [200, 140]),
+			title: String(g.title ?? ''),
+		};
+		put(out, 'color', colour(g.color, `${at} color`));
+		if (g.selected) out.selected = true;
+		return out;
+	});
+}
+
 function normaliseEntries(items, where) {
 	if (items === undefined || items === null) return [];
 	if (!Array.isArray(items)) throw new TypeError(`${where} wants an array of items`);
@@ -295,7 +319,7 @@ function readView(view, where, out) {
 function graphDispatcher(node, where) {
 	const fns = {};
 	for (const name of ['onSelect', 'onBox', 'onMove', 'onConnect', 'onDisconnect', 'onWireSelect',
-		'onWireDropped', 'onContext', 'onCommand', 'onAddRequest', 'onView']) {
+		'onWireDropped', 'onContext', 'onCommand', 'onAddRequest', 'onView', 'onCollapse', 'onGroupMove', 'onGroupSelect']) {
 		const fn = handler(node[name], `${where} ${name}`);
 		if (fn !== undefined) fns[name] = fn;
 	}
@@ -315,6 +339,9 @@ function graphDispatcher(node, where) {
 			case 'command': return fns.onCommand?.(GRAPH_COMMAND[e.index]);
 			case 'add': return fns.onAddRequest?.(plane, screen);
 			case 'view': return fns.onView?.(plane, e.value);
+			case 'collapse': return fns.onCollapse?.(e.target);
+			case 'groupMove': return fns.onGroupMove?.(e.index, e.x, e.y, e.item !== 0, e.done);
+			case 'groupSelect': return fns.onGroupSelect?.(e.index, SELECT_MODE[e.item]);
 		}
 		return undefined;
 	};
@@ -401,6 +428,19 @@ function normalise(node, path) {
 			put(out, 'decimals', node.decimals === undefined ? undefined : num(node.decimals, `${where} decimals`));
 			if (node.disabled) out.disabled = true;
 			break;
+		case 'dragFloat':
+			if (node.suffix !== undefined) out.suffix = String(node.suffix);
+			if (node.value !== undefined) out.value = num(node.value, `${where} value`);
+			put(out, 'min', node.min === undefined ? undefined : num(node.min, `${where} min`));
+			put(out, 'max', node.max === undefined ? undefined : num(node.max, `${where} max`));
+			put(out, 'speed', node.speed === undefined ? undefined : num(node.speed, `${where} speed`));
+			put(out, 'step', node.step === undefined ? undefined : num(node.step, `${where} step`));
+			put(out, 'decimals', node.decimals === undefined ? undefined : num(node.decimals, `${where} decimals`));
+			if (node.disabled) out.disabled = true;
+			break;
+		case 'tooltip':
+			if (node.hint !== undefined) out.suffix = String(node.hint);
+			break;
 		case 'checkbox':
 			if (node.checked !== undefined) out.checked = !!node.checked;
 			break;
@@ -459,10 +499,15 @@ function normalise(node, path) {
 			out.nodes = normaliseGraphNodes(node.nodes, `${where} nodes`);
 			out.ports = normaliseGraphPorts(node.ports, `${where} ports`);
 			out.wires = normaliseGraphWires(node.wires, `${where} wires`);
+			out.groups = normaliseGraphGroups(node.groups, `${where} groups`);
 			readView(node.view, `${where} view`, out);
 			put(out, 'onGraph', graphDispatcher(node, where));
 			put(out, 'canConnect', handler(node.canConnect, `${where} canConnect`));
 			if (node.onView) out.graphView = true;
+			if (node.onCollapse) out.graphCollapse = true;
+			if (node.onGroupMove) out.graphGroupMove = true;
+			if (node.onGroupSelect) out.graphGroupSelect = true;
+			if (node.dots) out.dots = true;
 			// Its colours; `accent` (the selection) and `textColor` are read by
 			// the shared block above.
 			put(out, 'planeColor', colour(node.planeColor, `${where} planeColor`));
@@ -706,6 +751,7 @@ export function patchFields(key, props, verb) {
 	if ('nodes' in props) out.nodes = normaliseGraphNodes(props.nodes, `${where} nodes`);
 	if ('ports' in props) out.ports = normaliseGraphPorts(props.ports, `${where} ports`);
 	if ('wires' in props) out.wires = normaliseGraphWires(props.wires, `${where} wires`);
+	if ('groups' in props) out.groups = normaliseGraphGroups(props.groups, `${where} groups`);
 	if ('view' in props) readView(props.view, `${where} view`, out);
 	if ('items' in props) out.items = normaliseEntries(props.items, `${where} items`);
 	if ('at' in props) out.at = pair(props.at, `${where} at`, [0, 0]);
@@ -927,6 +973,18 @@ export const ui = {
 	//   three.ui.draw([{ op: 'circle', center: [p.x / s, p.y / s], radius: 8 }]);
 	get scale() { return H.uiScale(); },
 	set scale(value) { H.uiScale(value); },
+
+	// Sets the global CUI theme for built-in widgets. Omitted fields fall back
+	// to CUI's built-in DARK_THEME.
+	setTheme(theme = {}) {
+		const out = {};
+		for (const k of ['surface', 'panel', 'control', 'hover', 'active', 'border', 'accent', 'accentHover', 'onAccent', 'text', 'muted', 'danger', 'dangerBg', 'success', 'shadow']) {
+			if (theme[k] !== undefined && theme[k] !== null) out[k] = readColor(theme[k], `three.ui.setTheme ${k}`);
+		}
+		if (theme.textSize !== undefined) out.textSize = num(theme.textSize, 'three.ui.setTheme textSize');
+		if (theme.radius !== undefined) out.radius = num(theme.radius, 'three.ui.setTheme radius');
+		H.uiTheme(out);
+	},
 
 	// Pixels on the GPU for an `image` op, answered as a handle:
 	//

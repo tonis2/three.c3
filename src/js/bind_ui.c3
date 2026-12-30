@@ -269,6 +269,7 @@ struct UiKeys
 	js::Key min;
 	js::Key max;
 	js::Key step;
+	js::Key speed;
 	js::Key curve;
 	js::Key offset;
 	js::Key decimals;
@@ -284,6 +285,10 @@ struct UiKeys
 	js::Key header_color;
 	js::Key card_border;
 	js::Key graph_view;
+	js::Key dots;
+	js::Key graph_collapse;
+	js::Key graph_group_move;
+	js::Key graph_group_select;
 	// Its handlers
 	js::Key on_click;
 	js::Key on_change;
@@ -325,6 +330,7 @@ struct UiKeys
 	js::Key nodes;
 	js::Key ports;
 	js::Key wires;
+	js::Key groups;
 	// Their entries
 	js::Key op;
 	js::Key at;
@@ -336,6 +342,7 @@ struct UiKeys
 	js::Key blur;
 	js::Key corners;
 	js::Key texture;
+	js::Key uv;
 	js::Key label;
 	js::Key shortcut;
 	js::Key separator;
@@ -388,6 +395,7 @@ fn void? JsRuntime.bind_ui_verbs(&self, js::Value host)
 	self.js.@bind(host, "uiTexture", &js_ui_texture, self)!;
 	self.js.@bind(host, "uiTextureFree", &js_ui_texture_free, self)!;
 	self.js.@bind(host, "uiIcon", &js_ui_icon, self)!;
+	self.js.@bind(host, "uiTheme", &js_ui_theme, self)!;
 }
 
 // ============================================================================
@@ -401,6 +409,7 @@ const String[*] UI_KIND_NAMES = {
 	"button", "checkbox", "slider", "select", "tree", "textfield",
 	"confirmDialog", "menu", "fileBrowser", "dialog",
 	"nodeGraph", "nodeCard", "portRow", "contextMenu",
+	"tooltip", "dragFloat",
 };
 $assert UI_KIND_NAMES.len == UiNodeKind::len;
 
@@ -737,6 +746,43 @@ fn int? js_ui_icon(JsRuntime* self, String svg, Vec4 color, Vec4 dim, String off
 }
 
 <*
+ `three.ui.setTheme(theme)` — sets the global CUI theme starting from
+ `DARK_THEME` and overriding any fields supplied in `theme`.
+
+ @return? js::THREW
+*>
+fn void? js_ui_theme(JsRuntime* self, js::Value obj)
+{
+	UiLayer* layer = self.ui_layer()!;
+	cui::widgets::Theme t = cui::widgets::DARK_THEME;
+	if (!obj.is_nullish())
+	{
+		js::Engine* js = self.js;
+		@pool()
+		{
+			if (has_field(js, obj, js.key("surface")!)!) t.surface = (cui::Color)field_vec4(js, obj, js.key("surface")!)!;
+			if (has_field(js, obj, js.key("panel")!)!) t.panel = (cui::Color)field_vec4(js, obj, js.key("panel")!)!;
+			if (has_field(js, obj, js.key("control")!)!) t.control = (cui::Color)field_vec4(js, obj, js.key("control")!)!;
+			if (has_field(js, obj, js.key("hover")!)!) t.hover = (cui::Color)field_vec4(js, obj, js.key("hover")!)!;
+			if (has_field(js, obj, js.key("active")!)!) t.active = (cui::Color)field_vec4(js, obj, js.key("active")!)!;
+			if (has_field(js, obj, js.key("border")!)!) t.border = (cui::Color)field_vec4(js, obj, js.key("border")!)!;
+			if (has_field(js, obj, js.key("accent")!)!) t.accent = (cui::Color)field_vec4(js, obj, js.key("accent")!)!;
+			if (has_field(js, obj, js.key("accentHover")!)!) t.accent_hover = (cui::Color)field_vec4(js, obj, js.key("accentHover")!)!;
+			if (has_field(js, obj, js.key("onAccent")!)!) t.on_accent = (cui::Color)field_vec4(js, obj, js.key("onAccent")!)!;
+			if (has_field(js, obj, js.key("text")!)!) t.text = (cui::Color)field_vec4(js, obj, js.key("text")!)!;
+			if (has_field(js, obj, js.key("muted")!)!) t.muted = (cui::Color)field_vec4(js, obj, js.key("muted")!)!;
+			if (has_field(js, obj, js.key("danger")!)!) t.danger = (cui::Color)field_vec4(js, obj, js.key("danger")!)!;
+			if (has_field(js, obj, js.key("dangerBg")!)!) t.danger_bg = (cui::Color)field_vec4(js, obj, js.key("dangerBg")!)!;
+			if (has_field(js, obj, js.key("success")!)!) t.success = (cui::Color)field_vec4(js, obj, js.key("success")!)!;
+			if (has_field(js, obj, js.key("shadow")!)!) t.shadow = (cui::Color)field_vec4(js, obj, js.key("shadow")!)!;
+			if (has_field(js, obj, js.key("textSize")!)!) t.text_size = field_float(js, obj, js.key("textSize")!)!;
+			if (has_field(js, obj, js.key("radius")!)!) t.radius = field_float(js, obj, js.key("radius")!)!;
+		};
+	}
+	layer.set_theme(t);
+}
+
+<*
  `three.ui.patch(key, props)` — write the named fields of one keyed node.
 
  The retained half of the API, keyed by string rather than by handle: a HUD that
@@ -827,10 +873,10 @@ fn void? JsRuntime.patch_tree(&self, UiLayer* layer, String key, js::Value props
 		layer.reset_list(node);
 		self.read_entries(layer, props, node)!;
 	}
-	else if (has_field(js, props, k.nodes)! || has_field(js, props, k.ports)! || has_field(js, props, k.wires)!)
+	else if (has_field(js, props, k.nodes)! || has_field(js, props, k.ports)! || has_field(js, props, k.wires)! || has_field(js, props, k.groups)!)
 	{
-		// The three share the node's strings, so a patch naming one is a reset
-		// of all three — the two it did not name are put back as they were.
+		// The four share the node's strings, so a patch naming one is a reset
+		// of all four — the ones it did not name are put back as they were.
 		self.relist_graph(layer, props, node)!;
 	}
 	else
@@ -1002,6 +1048,7 @@ fn void? JsRuntime.read_node(&self, UiLayer* layer, js::Value value, int parent,
 		.min = field_float(js, value, k.min)!,
 		.max = field_float(js, value, k.max)!,
 		.step = field_float(js, value, k.step)!,
+		.speed = field_float(js, value, k.speed)!,
 		.curve = field_float(js, value, k.curve)!,
 		.offset = field_float(js, value, k.offset)!,
 		.decimals = field_uint(js, value, k.decimals)!,
@@ -1024,6 +1071,10 @@ fn void? JsRuntime.read_node(&self, UiLayer* layer, js::Value value, int parent,
 		.graph_card = field_vec4(js, value, k.card_color)!,
 		.graph_header = field_vec4(js, value, k.header_color)!,
 		.graph_border = field_vec4(js, value, k.card_border)!,
+		.graph_dots = field_truth(js, value, k.dots)!,
+		.graph_collapse = field_truth(js, value, k.graph_collapse)!,
+		.graph_group_move = field_truth(js, value, k.graph_group_move)!,
+		.graph_group_select = field_truth(js, value, k.graph_group_select)!,
 	};
 	bool graph_view = field_truth(js, value, k.graph_view)!;
 
@@ -1086,6 +1137,7 @@ fn void? JsRuntime.read_node(&self, UiLayer* layer, js::Value value, int parent,
 			self.read_graph_nodes(layer, value, index)!;
 			self.read_graph_ports(layer, value, index)!;
 			self.read_graph_wires(layer, value, index)!;
+			self.read_graph_groups(layer, value, index)!;
 		case CONTEXT_MENU:
 			self.read_entries(layer, value, index)!;
 		default:
@@ -1131,6 +1183,7 @@ fn void? JsRuntime.read_ops(&self, UiLayer* layer, js::Value node, uint index)
 				.corners = field_vec4(js, entry, k.corners)!,
 				.text = field_text(js, entry, k.text)!,
 				.texture = field_uint(js, entry, k.texture)!,
+				.uv = field_vec4(js, entry, k.uv)!,
 			});
 		}
 	}!;
@@ -1312,7 +1365,28 @@ fn void? JsRuntime.read_graph_wires(&self, UiLayer* layer, js::Value node, uint 
 }
 
 <*
- Replaces whichever of a `nodeGraph`'s three lists a patch names, and keeps the
+ A `nodeGraph`'s backdrop groups: `pos`, `size`, `title`, `color`, `selected`.
+
+ @return? js::THREW
+*>
+fn void? JsRuntime.read_graph_groups(&self, UiLayer* layer, js::Value node, uint index)
+{
+	js::Engine* js = self.js;
+	UiKeys* k = &self.ui_keys;
+	@each_entry(js, node, k.groups; js::Value entry)
+	{
+		layer.push_graph_group(index, {
+			.pos = field_vec2(js, entry, k.pos)!,
+			.size = field_vec2(js, entry, k.size)!,
+			.title = field_text(js, entry, k.title)!,
+			.color = field_vec4(js, entry, k.color)!,
+			.selected = field_truth(js, entry, k.selected)!,
+		});
+	}!;
+}
+
+<*
+ Replaces whichever of a `nodeGraph`'s four lists a patch names, and keeps the
  others — see `UiLayer.reset_graph`.
 
  @return? js::THREW
@@ -1323,10 +1397,12 @@ fn void? JsRuntime.relist_graph(&self, UiLayer* layer, js::Value props, uint nod
 	bool nodes = has_field(self.js, props, k.nodes)!;
 	bool ports = has_field(self.js, props, k.ports)!;
 	bool wires = has_field(self.js, props, k.wires)!;
-	layer.reset_graph(node, nodes, ports, wires);
+	bool groups = has_field(self.js, props, k.groups)!;
+	layer.reset_graph(node, nodes, ports, wires, groups);
 	if (nodes) self.read_graph_nodes(layer, props, node)!;
 	if (ports) self.read_graph_ports(layer, props, node)!;
 	if (wires) self.read_graph_wires(layer, props, node)!;
+	if (groups) self.read_graph_groups(layer, props, node)!;
 }
 
 <*
@@ -1442,6 +1518,9 @@ fn String ui_graph_name(UiGraphEvent kind) @local
 		case COMMAND: return "command";
 		case ADD: return "add";
 		case VIEW: return "view";
+		case COLLAPSE: return "collapse";
+		case GROUP_MOVE: return "groupMove";
+		case GROUP_SELECT: return "groupSelect";
 	}
 }
 

@@ -148,8 +148,9 @@ struct UiOp
 	// Per-corner radius {TL, TR, BR, BL}.
 	Vec4 corners;
 	String text;
-	// IMAGE only: a handle `UiLayer.texture` gave out.
+	// IMAGE only: a handle `UiLayer.texture` gave out, and optional UV sub-rect.
 	uint texture;
+	Vec4 uv;
 }
 
 <*
@@ -248,6 +249,7 @@ fn void UiPainting.paint(&self, cui::Element* elem, cui::Painter* painter) @dyna
 					op.to,
 					{
 						.texture = (cui::Texture)op.texture,
+						.uv = op.uv,
 						.border_color = (cui::Color)op.border_color,
 						.border_width = op.border_width,
 						.border_radius = op.corners,
@@ -507,6 +509,10 @@ enum UiNodeKind : char
 	// A menu that opens at a point: the right-click menu, and a node editor's
 	// "add a node" search.
 	CONTEXT_MENU,
+	// A hover tooltip wrapper around its child widget.
+	TOOLTIP,
+	// A scrubbable numeric field with click-to-type editing.
+	DRAG_FLOAT,
 }
 
 <*
@@ -540,6 +546,7 @@ fn bool UiNodeKind.interactive(self)
 		case DIALOG:
 		case NODE_GRAPH:
 		case CONTEXT_MENU:
+		case DRAG_FLOAT:
 			return true;
 		default:
 			return false;
@@ -664,6 +671,7 @@ struct UiNodeSpec
 	float min;
 	float max;
 	float step;
+	float speed;
 	float curve;
 	float offset;
 	uint decimals;
@@ -701,6 +709,10 @@ struct UiNodeSpec
 	Vec4 graph_card;
 	Vec4 graph_header;
 	Vec4 graph_border;
+	bool graph_dots;
+	bool graph_collapse;
+	bool graph_group_move;
+	bool graph_group_select;
 
 	// Which of the five stateful fields the snapshot actually named.
 	bool has_text;
@@ -796,6 +808,9 @@ enum UiGraphEvent : char
 	COMMAND, // index = GraphCommand
 	ADD, // at = plane, screen
 	VIEW, // at = pan, value = zoom
+	COLLAPSE, // target = node
+	GROUP_MOVE, // index = group, at = delta, item = resize (0/1), flag = done
+	GROUP_SELECT, // index = group, item = SelectMode
 }
 
 <*
@@ -895,6 +910,15 @@ struct UiGraphWire
 	bool selected;
 }
 
+struct UiGraphGroup
+{
+	Vec2 pos;
+	Vec2 size;
+	String title;
+	Vec4 color;
+	bool selected;
+}
+
 struct UiMenuEntry
 {
 	String label;
@@ -951,6 +975,7 @@ struct UiNode
 	List{cui::widgets::GraphNode} graph_nodes;
 	List{cui::widgets::GraphPort} graph_ports;
 	List{cui::widgets::GraphWire} graph_wires;
+	List{cui::widgets::GraphGroup} graph_groups;
 	List{cui::widgets::ContextMenuItem} entries;
 
 	// A `fileBrowser`'s confinement, copied off the spec and pointing into
@@ -991,6 +1016,7 @@ fn void UiNode.free(&self)
 	self.graph_nodes.free();
 	self.graph_ports.free();
 	self.graph_wires.free();
+	self.graph_groups.free();
 	self.entries.free();
 	if (self.key) self.key.free();
 	*self = { };
@@ -1015,6 +1041,7 @@ fn void UiNode.drop_list(&self)
 	self.graph_nodes.clear();
 	self.graph_ports.clear();
 	self.graph_wires.clear();
+	self.graph_groups.clear();
 	self.entries.clear();
 }
 
@@ -1070,6 +1097,8 @@ struct UiLayer
 	cui::Ui* ui;
 	cui::vulkan::CanvasPass pass;
 	cui::FontId font;
+	cui::widgets::Theme theme;
+	bool has_theme;
 
 	// The lower floor of the fixed root: where a script's snapshot is grafted.
 	// Never released, so `set_tree` is one unmount and one append rather than a
@@ -1320,6 +1349,7 @@ fn void? UiLayer.ensure_sized(&self, Gpu* gpu, vk::Extent2D extent, vk::Format f
 	// and this is its answer to that.
 	self.ui.provide(self);
 	self.ui.provide(&self.clipboard);
+	if (self.has_theme) self.ui.provide(&self.theme);
 
 	// An empty label pinned to the top-left. It measures to nothing and paints
 	// nothing until `set_overlay` gives it a string, so bringing the layer up
@@ -1342,10 +1372,25 @@ fn void? UiLayer.ensure_sized(&self, Gpu* gpu, vk::Extent2D extent, vk::Format f
 				.margin = { 12, 12 },
 			},
 			self.overlay_element
-		)
+		),
+		self.ui.@node((cui::widgets::TooltipHost){ })
 	);
 	root.ignores_pointer = true;
 	self.ui.build(root);
+}
+
+<*
+ Sets the global CUI theme provided to all built-in widgets.
+
+ @param theme : `The palette and typography defaults to apply.`
+*>
+fn void UiLayer.set_theme(&self, cui::widgets::Theme theme)
+{
+	self.theme = theme;
+	self.has_theme = true;
+	if (self.ui == null) return;
+	self.ui.provide(&self.theme);
+	self.ui.invalidate(cui::widgets::Theme);
 }
 
 <*
@@ -1702,6 +1747,7 @@ fn void repoint_node(UiNode* node) @local
 			graph.nodes = node.graph_nodes.array_view();
 			graph.ports = node.graph_ports.array_view();
 			graph.wires = node.graph_wires.array_view();
+			graph.groups = node.graph_groups.array_view();
 		case CONTEXT_MENU:
 			node.element.widget_as(cui::widgets::ContextMenu).items = node.entries.array_view();
 		default:
@@ -2059,6 +2105,8 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 		{
 			case SLIDER:
 				if (!spec.has_value) spec.value = prior.element.widget_as(cui::widgets::Slider).value;
+			case DRAG_FLOAT:
+				if (!spec.has_value) spec.value = prior.element.widget_as(cui::widgets::DragFloat).value;
 			case CHECKBOX:
 				if (!spec.has_checked) spec.checked = prior.element.widget_as(cui::widgets::Checkbox).checked;
 			case SCROLL:
@@ -2133,6 +2181,7 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 	node.graph_nodes.init(mem, 0);
 	node.graph_ports.init(mem, 0);
 	node.graph_wires.init(mem, 0);
+	node.graph_groups.init(mem, 0);
 	node.entries.init(mem, 0);
 	if (spec.key.len > 0)
 	{
@@ -2192,8 +2241,9 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 	cui::TextStyle label_style = {
 		.font = spec.font,
 		.size = spec.text_size,
-		.color = ui_color(spec.text_color, UI_TEXT),
+		.color = ui_color(spec.text_color, self.has_theme ? self.theme.text : UI_TEXT),
 	};
+	cui::widgets::Theme* active_theme = self.has_theme ? &self.theme : null;
 
 	cui::Element* element;
 	switch (spec.kind)
@@ -2254,7 +2304,7 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 					.text = text,
 					.font = spec.font,
 					.size = spec.text_size,
-					.color = ui_color(spec.color, UI_TEXT),
+					.color = ui_color(spec.color, self.has_theme ? self.theme.text : UI_TEXT),
 				}
 			);
 		case DRAW:
@@ -2269,18 +2319,24 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 				}
 			);
 		case BUTTON:
+			cui::RectStyle btn_surf = surface;
+			if (self.has_theme && spec.radii.x == 0 && spec.radii.y == 0 && spec.radii.z == 0 && spec.radii.w == 0)
+			{
+				btn_surf.border_radius = self.theme.radii();
+			}
 			element = self.ui.@node(
 				(cui::widgets::Button){
 					.size = spec.size,
-					.style = { ...surface, .color = ui_color(spec.color, UI_SURFACE) },
-					.hover_style = { ...surface, .color = ui_color(spec.hover_color, UI_HOVER) },
-					.press_style = { ...surface, .color = ui_color(spec.press_color, UI_ACCENT) },
+					.style = { ...btn_surf, .color = ui_color(spec.color, self.has_theme ? self.theme.control : UI_SURFACE) },
+					.hover_style = { ...btn_surf, .color = ui_color(spec.hover_color, self.has_theme ? self.theme.hover : UI_HOVER) },
+					.press_style = { ...btn_surf, .color = ui_color(spec.press_color, self.has_theme ? self.theme.accent : UI_ACCENT) },
 					.on_click = spec.on_click ? &ui_click : null,
 					.label = text,
 					.label_style = label_style,
 				}
 			);
 		case CHECKBOX:
+			cui::widgets::CheckboxStyle cb_base = self.has_theme ? self.theme.checkbox_style() : cui::widgets::DEFAULT_CHECKBOX_STYLE;
 			element = self.ui.@node(
 				(cui::widgets::Checkbox){
 					.label = text,
@@ -2288,23 +2344,24 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 					.size = spec.size,
 					.on_change = spec.on_change ? &ui_toggle : null,
 					.style = {
-						...cui::widgets::DEFAULT_CHECKBOX_STYLE,
-						.color = ui_color(spec.color, cui::widgets::DEFAULT_CHECKBOX_STYLE.color),
-						.hover_color = ui_color(spec.hover_color, cui::widgets::DEFAULT_CHECKBOX_STYLE.hover_color),
-						.checked_color = ui_color(spec.accent, cui::widgets::DEFAULT_CHECKBOX_STYLE.checked_color),
-						.text_color = ui_color(spec.text_color, cui::widgets::DEFAULT_CHECKBOX_STYLE.text_color),
+						...cb_base,
+						.color = ui_color(spec.color, cb_base.color),
+						.hover_color = ui_color(spec.hover_color, cb_base.hover_color),
+						.checked_color = ui_color(spec.accent, cb_base.checked_color),
+						.text_color = ui_color(spec.text_color, cb_base.text_color),
 						.font = spec.font,
 						.text_size = spec.text_size > 0
 							? spec.text_size
-							: cui::widgets::DEFAULT_CHECKBOX_STYLE.text_size,
+							: cb_base.text_size,
 						// The box grows and shrinks with the text, so a small
 						// label does not sit beside a full-size square.
-						.box = cui::widgets::DEFAULT_CHECKBOX_STYLE.box * ui_text_scale(spec.text_size, cui::widgets::DEFAULT_CHECKBOX_STYLE.text_size),
-						.gap = cui::widgets::DEFAULT_CHECKBOX_STYLE.gap * ui_text_scale(spec.text_size, cui::widgets::DEFAULT_CHECKBOX_STYLE.text_size),
+						.box = cb_base.box * ui_text_scale(spec.text_size, cb_base.text_size),
+						.gap = cb_base.gap * ui_text_scale(spec.text_size, cb_base.text_size),
 					},
 				}
 			);
 		case SLIDER:
+			cui::widgets::SliderStyle sl_base = self.has_theme ? self.theme.slider_style() : cui::widgets::DEFAULT_SLIDER_STYLE;
 			element = self.ui.@node(
 				(cui::widgets::Slider){
 					.label = text,
@@ -2320,15 +2377,15 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 					.on_change = spec.on_change ? &ui_slide : null,
 					.on_commit = spec.on_commit ? &ui_commit : null,
 					.style = {
-						...cui::widgets::DEFAULT_SLIDER_STYLE,
-						.track = ui_color(spec.color, cui::widgets::DEFAULT_SLIDER_STYLE.track),
-						.fill = ui_color(spec.accent, cui::widgets::DEFAULT_SLIDER_STYLE.fill),
-						.hover_fill = ui_color(spec.hover_color, cui::widgets::DEFAULT_SLIDER_STYLE.hover_fill),
-						.label_color = ui_color(spec.text_color, cui::widgets::DEFAULT_SLIDER_STYLE.label_color),
+						...sl_base,
+						.track = ui_color(spec.color, sl_base.track),
+						.fill = ui_color(spec.accent, sl_base.fill),
+						.hover_fill = ui_color(spec.hover_color, sl_base.hover_fill),
+						.label_color = ui_color(spec.text_color, sl_base.label_color),
 						.font = spec.font,
 						.text_size = spec.text_size > 0
 							? spec.text_size
-							: cui::widgets::DEFAULT_SLIDER_STYLE.text_size,
+							: sl_base.text_size,
 					},
 				}
 			);
@@ -2339,11 +2396,11 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 					.width = spec.size.x,
 					.open = keep_open,
 					.on_change = spec.on_change ? &ui_pick : null,
-					.style = ui_select_style(spec.text_size),
+					.style = ui_select_style(spec.text_size, active_theme),
 				}
 			);
 		case TREE:
-			cui::widgets::TreeStyle base = cui::widgets::DEFAULT_TREE_STYLE;
+			cui::widgets::TreeStyle base = self.has_theme ? self.theme.tree_style() : cui::widgets::DEFAULT_TREE_STYLE;
 			UiTreeStyle ts = spec.tree_style;
 			element = self.ui.@node(
 				(cui::widgets::Tree){
@@ -2375,6 +2432,7 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 				}
 			);
 		case TEXTFIELD:
+			cui::widgets::TextFieldStyle tf_base = self.has_theme ? self.theme.text_field_style() : cui::widgets::DEFAULT_TEXT_FIELD_STYLE;
 			element = self.ui.@node(
 				(cui::widgets::TextField){
 					.placeholder = suffix,
@@ -2384,92 +2442,72 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 					.on_change = spec.on_change ? &ui_typed : null,
 					.on_submit = spec.on_submit ? &ui_submit : null,
 					.style = {
-						...cui::widgets::DEFAULT_TEXT_FIELD_STYLE,
-						.background = ui_color(spec.color, cui::widgets::DEFAULT_TEXT_FIELD_STYLE.background),
-						.border = ui_color(spec.border_color, cui::widgets::DEFAULT_TEXT_FIELD_STYLE.border),
-						.border_focused = ui_color(spec.accent, cui::widgets::DEFAULT_TEXT_FIELD_STYLE.border_focused),
-						.text = ui_color(spec.text_color, cui::widgets::DEFAULT_TEXT_FIELD_STYLE.text),
+						...tf_base,
+						.background = ui_color(spec.color, tf_base.background),
+						.border = ui_color(spec.border_color, tf_base.border),
+						.border_focused = ui_color(spec.accent, tf_base.border_focused),
+						.text = ui_color(spec.text_color, tf_base.text),
 						.text_size = spec.text_size > 0
 							? spec.text_size
-							: cui::widgets::DEFAULT_TEXT_FIELD_STYLE.text_size,
+							: tf_base.text_size,
 						// Padding in proportion to the text, so a field drawn
 						// small (a zoomed-out node) is a smaller field and not
 						// small text in a full-size box.
-						.padding = cui::widgets::DEFAULT_TEXT_FIELD_STYLE.padding
-							* ui_text_scale(spec.text_size, cui::widgets::DEFAULT_TEXT_FIELD_STYLE.text_size),
+						.padding = tf_base.padding
+							* ui_text_scale(spec.text_size, tf_base.text_size),
 					},
 				}
 			);
 		case CONFIRM_DIALOG:
-			// The message and the two callbacks are NOT set here: a
-			// `ConfirmDialog` takes them through `ask`, which copies the sentence
-			// into a buffer of its own — the whole reason the widget exists is
-			// that the question is decided when it is asked rather than when the
-			// tree is built. Opening it is below, once the element is on the node.
+			cui::widgets::DialogStyle cd_base = self.has_theme ? self.theme.dialog_style() : cui::widgets::DEFAULT_DIALOG_STYLE;
+			cui::widgets::ConfirmButtonStyle cb_btn = self.has_theme ? self.theme.confirm_button_style() : cui::widgets::DEFAULT_CONFIRM_BUTTONS;
 			element = self.ui.@node(
 				(cui::widgets::ConfirmDialog){
 					.title = title,
 					.confirm_label = confirm,
 					.decline_label = decline,
 					.style = {
-						...cui::widgets::DEFAULT_DIALOG_STYLE,
-						.panel_color = ui_color(spec.color, cui::widgets::DEFAULT_DIALOG_STYLE.panel_color),
-						.panel_border = ui_color(spec.border_color, cui::widgets::DEFAULT_DIALOG_STYLE.panel_border),
-						.text_color = ui_color(spec.text_color, cui::widgets::DEFAULT_DIALOG_STYLE.text_color),
+						...cd_base,
+						.panel_color = ui_color(spec.color, cd_base.panel_color),
+						.panel_border = ui_color(spec.border_color, cd_base.panel_border),
+						.text_color = ui_color(spec.text_color, cd_base.text_color),
 						.font = spec.font,
 						.text_size = spec.text_size > 0
 							? spec.text_size
-							: cui::widgets::DEFAULT_DIALOG_STYLE.text_size,
+							: cd_base.text_size,
 					},
 					.buttons = {
-						...cui::widgets::DEFAULT_CONFIRM_BUTTONS,
-						.accent = ui_color(spec.accent, cui::widgets::DEFAULT_CONFIRM_BUTTONS.accent),
-						.hover = ui_color(spec.hover_color, cui::widgets::DEFAULT_CONFIRM_BUTTONS.hover),
-						.press = ui_color(spec.press_color, cui::widgets::DEFAULT_CONFIRM_BUTTONS.press),
+						...cb_btn,
+						.accent = ui_color(spec.accent, cb_btn.accent),
+						.hover = ui_color(spec.hover_color, cb_btn.hover),
+						.press = ui_color(spec.press_color, cb_btn.press),
 						.font = spec.font,
 					},
 				}
 			);
 		case MENU:
-			// `menus` is empty until `repoint`, for the reason a Select's options
-			// are: `push_menu` is still growing the list a `Menu[]` would point
-			// into. A bar with nothing in it is a strip of background, which is
-			// exactly what a snapshot that named no menus asked for.
+			cui::widgets::MenuStyle mn_base = self.has_theme ? self.theme.menu_style() : cui::widgets::DEFAULT_MENU_STYLE;
 			element = self.ui.@node(
 				(cui::widgets::MenuBar){
 					.style = {
-						...cui::widgets::DEFAULT_MENU_STYLE,
-						.bar_color = ui_color(spec.color, cui::widgets::DEFAULT_MENU_STYLE.bar_color),
-						.panel_color = ui_color(spec.color, cui::widgets::DEFAULT_MENU_STYLE.panel_color),
-						.bar_border = ui_color(spec.border_color, cui::widgets::DEFAULT_MENU_STYLE.bar_border),
-						.panel_border = ui_color(spec.border_color, cui::widgets::DEFAULT_MENU_STYLE.panel_border),
-						.hover_color = ui_color(spec.hover_color, cui::widgets::DEFAULT_MENU_STYLE.hover_color),
-						.open_color = ui_color(spec.accent, cui::widgets::DEFAULT_MENU_STYLE.open_color),
-						.text_color = ui_color(spec.text_color, cui::widgets::DEFAULT_MENU_STYLE.text_color),
+						...mn_base,
+						.bar_color = ui_color(spec.color, mn_base.bar_color),
+						.panel_color = ui_color(spec.color, mn_base.panel_color),
+						.bar_border = ui_color(spec.border_color, mn_base.bar_border),
+						.panel_border = ui_color(spec.border_color, mn_base.panel_border),
+						.hover_color = ui_color(spec.hover_color, mn_base.hover_color),
+						.open_color = ui_color(spec.accent, mn_base.open_color),
+						.text_color = ui_color(spec.text_color, mn_base.text_color),
 						.font = spec.font,
 						.text_size = spec.text_size > 0
 							? spec.text_size
-							: cui::widgets::DEFAULT_MENU_STYLE.text_size,
-						.bar_height = spec.size.y > 0 ? spec.size.y : cui::widgets::DEFAULT_MENU_STYLE.bar_height,
+							: mn_base.text_size,
+						.bar_height = spec.size.y > 0 ? spec.size.y : mn_base.bar_height,
 					},
 				}
 			);
 		case DIALOG:
-			// The body is built here and lent to cui, and that is the whole of
-			// what makes this kind snapshot-shaped. `Dialog.body` is a
-			// `ViewBuilder` cui calls on every open and whose subtree cui
-			// releases wholesale on close; handing it the snapshot's children
-			// would have cui free elements this layer still has `UiNode` records
-			// for, and hand the freed pointers back the next time the panel went
-			// up. `Dialog.content` is borrowed instead — see `UiNode.content`.
-			//
-			// A `Column` for the body rather than a `Stack`, because it is a
-			// panel's contents rather than a floor: a Stack fills what it is
-			// offered and the dialog frame offers it the whole screen less its
-			// margins, which would make every dialog window-sized. A Column hugs
-			// what is in it, so the panel comes out the size of its body — and
-			// the node's own `gap`, `size` and alignments are the body's, which
-			// is the only reading of them that means anything on this kind.
+			cui::widgets::DialogStyle dlg_base = self.has_theme ? self.theme.dialog_style() : cui::widgets::DEFAULT_DIALOG_STYLE;
 			held.content = self.ui.@node(
 				(cui::widgets::Column){
 					.gap = spec.gap,
@@ -2478,10 +2516,6 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 					.cross_align = cross,
 				}
 			);
-			// Transparent for the same reason a `column` node is: it is a
-			// container, and cui hit-tests the deepest rect containing the point
-			// whether or not the widget handles anything. Its children are still
-			// hit — `ignores_pointer` makes only this element see-through.
 			held.content.ignores_pointer = true;
 
 			element = self.ui.@node(
@@ -2490,73 +2524,27 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 					.content = held.content,
 					.modal = spec.modal,
 					.close_outside = spec.close_outside,
-					// Carried off the panel this one replaces, so a rebuild does
-					// not undo a drag. `placed` false is "centre it", which is
-					// what a dialog nobody has moved wants.
 					.at = dragged_to,
 					.placed = dragged,
-					// `on_close` is wired whether or not the script asked, the
-					// way a browser's `on_directory` is: it is one function per
-					// kind and `ui_dialog_close` drops the event when nobody is
-					// listening. Wiring it conditionally would buy nothing and
-					// cost the script the ability to attach a handler by patch.
 					.on_close = &ui_dialog_close,
 					.style = {
-						...cui::widgets::DEFAULT_DIALOG_STYLE,
-						.panel_color = ui_color(spec.color, cui::widgets::DEFAULT_DIALOG_STYLE.panel_color),
-						.panel_border = ui_color(spec.border_color, cui::widgets::DEFAULT_DIALOG_STYLE.panel_border),
-						.title_color = ui_color(spec.accent, cui::widgets::DEFAULT_DIALOG_STYLE.title_color),
-						.text_color = ui_color(spec.text_color, cui::widgets::DEFAULT_DIALOG_STYLE.text_color),
-						.hover_color = ui_color(spec.hover_color, cui::widgets::DEFAULT_DIALOG_STYLE.hover_color),
-						// The scrim rides on `press_color` because a dialog has
-						// no pressed state of its own and a modal's dim IS the
-						// colour a script wants to name; `js/prelude/ui.js`
-						// spells it `scrim`.
-						.scrim_color = ui_color(spec.press_color, cui::widgets::DEFAULT_DIALOG_STYLE.scrim_color),
+						...dlg_base,
+						.panel_color = ui_color(spec.color, dlg_base.panel_color),
+						.panel_border = ui_color(spec.border_color, dlg_base.panel_border),
+						.title_color = ui_color(spec.accent, dlg_base.title_color),
+						.text_color = ui_color(spec.text_color, dlg_base.text_color),
+						.hover_color = ui_color(spec.hover_color, dlg_base.hover_color),
+						.scrim_color = ui_color(spec.press_color, dlg_base.scrim_color),
 						.font = spec.font,
 						.text_size = spec.text_size > 0
 							? spec.text_size
-							: cui::widgets::DEFAULT_DIALOG_STYLE.text_size,
+							: dlg_base.text_size,
 					},
 				}
 			);
-
-			// **Where this node goes in the snapshot is not free: it belongs in a
-			// `stack`.** Two reasons, and neither is fixable from this side.
-			//
-			// The panel is placed against the element's `absolute`, which is the
-			// PREVIOUS emit's value — cui says as much and says to mount a dialog
-			// somewhere that does not move. A snapshot makes that sharper than it
-			// sounds: an element whose parent puts it at y=400 places its panel
-			// 400 short on the first layout, and the layout cache means there is
-			// no second one to correct it. The panel is simply off screen, for
-			// good. A `stack` puts every child at the same origin, so it does not
-			// move and there is nothing to lag behind.
-			//
-			// And a modal fills what it is offered, so in a `column` it takes a
-			// row of the column's whole height — or, if an earlier child already
-			// filled, is offered none of it. Overlapping children is what a stack
-			// is, which is the same answer twice.
-			//
-			// Raised only while modal, and the asymmetry is the point.
-			// `Ui.hit_test_element` walks raised children before plain ones, so
-			// a raise puts an element above every sibling under the same parent
-			// however early it was built — which is what "everything behind it
-			// is blocked" has to mean for a backdrop that would otherwise lose
-			// the pointer to any sibling mounted after it. A non-modal dialog
-			// keeps cui's own rule instead, where a later sibling paints over it
-			// on purpose: that is how an application's menu bar keeps its
-			// dropdowns above a panel built before it. A raise carries up its
-			// ancestors, so this lifts the whole floor the panel is on — and
-			// the floors keep their own order, because each raised branch stays
-			// where it was among the other raised ones.
 			element.raised = spec.modal;
 		case FILE_BROWSER:
-			// `on_directory` is wired whether or not the script asked for it: it
-			// is what enforces the root, and a browser that only reported where it
-			// had gone when somebody was listening would be confined only when
-			// somebody was listening. `ui_file_directory` drops the event itself
-			// when there is no handler.
+			cui::widgets::FileBrowserStyle fb_base = self.has_theme ? self.theme.file_browser_style() : cui::widgets::DEFAULT_FILE_BROWSER_STYLE;
 			element = self.ui.@node(
 				(cui::widgets::FileBrowser){
 					.start = text,
@@ -2564,13 +2552,13 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 					.on_select = spec.on_select ? &ui_file_select : null,
 					.on_directory = &ui_file_directory,
 					.style = {
-						...cui::widgets::DEFAULT_FILE_BROWSER_STYLE,
-						.text = ui_color(spec.text_color, cui::widgets::DEFAULT_FILE_BROWSER_STYLE.text),
-						.selected = ui_color(spec.accent, cui::widgets::DEFAULT_FILE_BROWSER_STYLE.selected),
-						.hover = ui_color(spec.hover_color, cui::widgets::DEFAULT_FILE_BROWSER_STYLE.hover),
+						...fb_base,
+						.text = ui_color(spec.text_color, fb_base.text),
+						.selected = ui_color(spec.accent, fb_base.selected),
+						.hover = ui_color(spec.hover_color, fb_base.hover),
 						.text_size = spec.text_size > 0
 							? spec.text_size
-							: cui::widgets::DEFAULT_FILE_BROWSER_STYLE.text_size,
+							: fb_base.text_size,
 					},
 				}
 			);
@@ -2579,7 +2567,7 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 				(cui::widgets::NodeGraph){
 					.size = spec.size,
 					.view = { .pan = spec.pan, .zoom = spec.zoom },
-					.style = ui_graph_style(spec),
+					.style = ui_graph_style(spec, active_theme),
 					.on_select = spec.on_graph ? &ui_graph_select : null,
 					.on_box = spec.on_graph ? &ui_graph_box : null,
 					.on_move = spec.on_graph ? &ui_graph_move : null,
@@ -2591,6 +2579,9 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 					.on_context = spec.on_graph ? &ui_graph_context : null,
 					.on_command = spec.on_graph ? &ui_graph_command : null,
 					.on_add_request = spec.on_graph ? &ui_graph_add : null,
+					.on_collapse = spec.graph_collapse ? &ui_graph_collapse : null,
+					.on_group_move = spec.graph_group_move ? &ui_graph_group_move : null,
+					.on_group_select = spec.graph_group_select ? &ui_graph_group_select : null,
 					.on_view = spec.on_view ? &ui_graph_view : null,
 				}
 			);
@@ -2605,9 +2596,42 @@ fn uint? UiLayer.push_node(&self, UiNodeSpec spec, int parent)
 					.placeholder = suffix,
 					.width = spec.size.x,
 					.max_height = spec.size.y,
-					.style = ui_select_style(spec.text_size),
+					.style = ui_select_style(spec.text_size, active_theme),
 					.on_choose = spec.on_choose ? &ui_menu_choose : null,
 					.on_dismiss = spec.on_dismiss ? &ui_menu_dismiss : null,
+				}
+			);
+		case TOOLTIP:
+			element = self.ui.@node((cui::widgets::Tooltip){ .text = text, .hint = suffix });
+		case DRAG_FLOAT:
+			cui::widgets::DragFloatStyle df_base = self.has_theme ? self.theme.drag_float_style() : cui::widgets::DEFAULT_DRAG_FLOAT_STYLE;
+			float df_k = ui_text_scale(spec.text_size, df_base.text_size);
+			element = self.ui.@node(
+				(cui::widgets::DragFloat){
+					.label = text,
+					.suffix = suffix,
+					.accent = (cui::Color)spec.accent,
+					.value = spec.value,
+					.min = spec.min,
+					.max = spec.max,
+					.speed = spec.speed,
+					.step = spec.step,
+					.decimals = spec.decimals,
+					.disabled = spec.disabled,
+					.size = spec.size,
+					.on_change_elem = spec.on_change ? &ui_drag_float_change : null,
+					.on_commit_elem = spec.on_commit ? &ui_drag_float_commit : null,
+					.style = {
+						...df_base,
+						.background = ui_color(spec.color, df_base.background),
+						.border = ui_color(spec.border_color, df_base.border),
+						.border_focused = ui_color(spec.accent, df_base.border_focused),
+						.text = ui_color(spec.text_color, df_base.text),
+						.font = spec.font,
+						.text_size = spec.text_size > 0 ? spec.text_size : df_base.text_size,
+						.height = df_base.height * df_k,
+						.pad_x = df_base.pad_x * df_k,
+					},
 				}
 			);
 	}
@@ -2904,6 +2928,7 @@ fn void UiLayer.push_graph_node(&self, uint node, UiGraphNode entry)
 			.error = (entry.flags & 2) != 0,
 			.running = (entry.flags & 4) != 0,
 			.muted = (entry.flags & 8) != 0,
+			.collapsed = (entry.flags & 16) != 0,
 		},
 		.progress = entry.progress,
 	});
@@ -2942,14 +2967,32 @@ fn void UiLayer.push_graph_wire(&self, uint node, UiGraphWire entry)
 }
 
 <*
+ One backdrop group of a `nodeGraph`.
+
+ @param node : `The index push_node answered with.`
+*>
+fn void UiLayer.push_graph_group(&self, uint node, UiGraphGroup entry)
+{
+	UiNode* held = self.at(node);
+	if (held == null) return;
+	held.graph_groups.push({
+		.pos = entry.pos,
+		.size = entry.size,
+		.title = entry.title.len > 0 ? held.keep_listed(entry.title) : "",
+		.color = (cui::Color)entry.color,
+		.selected = entry.selected,
+	});
+}
+
+<*
  Empties the lists of a `nodeGraph` a patch is about to replace, and keeps the
- others: the three share the node's strings and a reset frees them together,
+ others: the four share the node's strings and a reset frees them together,
  so a list that stays is copied aside — its strings into the frame's temp
  memory — and pushed back.
 
  @param node : `The index node_for answered with.`
 *>
-fn void UiLayer.reset_graph(&self, uint node, bool nodes, bool ports, bool wires)
+fn void UiLayer.reset_graph(&self, uint node, bool nodes, bool ports, bool wires, bool groups)
 {
 	UiNode* live = self.at(node);
 	if (live == null) return;
@@ -2958,6 +3001,7 @@ fn void UiLayer.reset_graph(&self, uint node, bool nodes, bool ports, bool wires
 		cui::widgets::GraphNode[] kept_nodes;
 		cui::widgets::GraphPort[] kept_ports;
 		cui::widgets::GraphWire[] kept_wires;
+		cui::widgets::GraphGroup[] kept_groups;
 		if (!nodes)
 		{
 			kept_nodes = @tclone_slice(live.graph_nodes.array_view());
@@ -2973,6 +3017,11 @@ fn void UiLayer.reset_graph(&self, uint node, bool nodes, bool ports, bool wires
 			foreach (&p : kept_ports) p.label = p.label.copy(tmem);
 		}
 		if (!wires) kept_wires = @tclone_slice(live.graph_wires.array_view());
+		if (!groups)
+		{
+			kept_groups = @tclone_slice(live.graph_groups.array_view());
+			foreach (&g : kept_groups) g.title = g.title.copy(tmem);
+		}
 
 		live.drop_list();
 		foreach (n : kept_nodes)
@@ -2987,6 +3036,11 @@ fn void UiLayer.reset_graph(&self, uint node, bool nodes, bool ports, bool wires
 			live.graph_ports.push(p);
 		}
 		foreach (w : kept_wires) live.graph_wires.push(w);
+		foreach (g : kept_groups)
+		{
+			g.title = g.title.len > 0 ? live.keep_listed(g.title) : "";
+			live.graph_groups.push(g);
+		}
 	};
 }
 
@@ -3128,6 +3182,17 @@ fn void UiLayer.patch(&self, uint node, UiPatch fields)
 		case SLIDER:
 			cui::widgets::Slider* widget = elem.widget_as(cui::widgets::Slider);
 			if (fields.has_value) widget.value = fields.value;
+			if (fields.has_min) widget.min = fields.min;
+			if (fields.has_max) widget.max = fields.max;
+			if (fields.has_disabled) widget.disabled = fields.disabled;
+			if (fields.has_text)
+			{
+				widget.label = live.retext(fields.text);
+				resize = true;
+			}
+		case DRAG_FLOAT:
+			cui::widgets::DragFloat* widget = elem.widget_as(cui::widgets::DragFloat);
+			if (fields.has_value && !widget.editing && !widget.drag.active()) widget.value = fields.value;
 			if (fields.has_min) widget.min = fields.min;
 			if (fields.has_max) widget.max = fields.max;
 			if (fields.has_disabled) widget.disabled = fields.disabled;
@@ -3459,12 +3524,22 @@ fn float ui_text_scale(float text_size, float default_size) @local
  A Select's style for a `textSize`: the default, with its rows and padding
  scaled to the text. Zero is the default whole.
 *>
-fn cui::widgets::MenuStyle ui_select_style(float text_size) @local
+fn cui::widgets::MenuStyle ui_select_style(float text_size, cui::widgets::Theme* theme = null) @local
 {
-	if (text_size <= 0) return { };
-	cui::widgets::MenuStyle base = cui::widgets::DEFAULT_MENU_STYLE;
+	cui::widgets::MenuStyle base = theme != null ? theme.menu_style() : cui::widgets::DEFAULT_MENU_STYLE;
+	if (text_size <= 0) return base;
 	float k = text_size / base.text_size;
 	return { ...base, .text_size = text_size, .bar_height = base.bar_height * k, .item_height = base.item_height * k, .pad_x = base.pad_x * k };
+}
+
+fn void ui_drag_float_change(cui::Element* elem, float value) @local
+{
+	ui_fire(elem, { .kind = UiEventKind.SLIDE, .value = value });
+}
+
+fn void ui_drag_float_commit(cui::Element* elem, float value) @local
+{
+	ui_fire(elem, { .kind = UiEventKind.COMMIT, .value = value });
 }
 
 fn void ui_commit(cui::Ui* ui, float value) @local
@@ -3522,9 +3597,25 @@ fn void ui_submit(cui::Ui* ui, String text) @local
  A `nodeGraph`'s look for a `textSize`: the default, with the card's rows and
  header scaled to the text. Zero is the default whole.
 *>
-fn cui::widgets::NodeGraphStyle ui_graph_style(UiNodeSpec spec) @local
+fn cui::widgets::NodeGraphStyle ui_graph_style(UiNodeSpec spec, cui::widgets::Theme* theme = null) @local
 {
 	cui::widgets::NodeGraphStyle s = cui::widgets::DEFAULT_NODE_GRAPH_STYLE;
+	if (theme != null)
+	{
+		s.plane.background = theme.surface;
+		s.card = theme.panel;
+		s.header = theme.control;
+		s.card_border = theme.border;
+		s.title = theme.text;
+		s.label = theme.text;
+		s.dim = theme.muted;
+		s.selected = theme.accent;
+		s.running = theme.success;
+		s.error = theme.danger;
+		s.radius = theme.base_radius();
+		s.box_border = theme.accent;
+		s.box_fill = (cui::Color)(Vec4){ theme.accent.x, theme.accent.y, theme.accent.z, 0.12 };
+	}
 	if (spec.text_size > 0)
 	{
 		float k = spec.text_size / s.text_size;
@@ -3534,6 +3625,8 @@ fn cui::widgets::NodeGraphStyle ui_graph_style(UiNodeSpec spec) @local
 		s.pad *= k;
 		s.port_radius *= k;
 	}
+	if (spec.radii.x > 0) s.radius = spec.radii.x;
+	s.plane.dots = spec.graph_dots;
 	s.plane.background = ui_color(spec.graph_plane, s.plane.background);
 	if (spec.graph_grid.w > 0)
 	{
@@ -3611,6 +3704,21 @@ fn void ui_graph_add(cui::Ui* ui, Vec2 plane, Vec2 screen) @local
 fn void ui_graph_view(cui::Ui* ui, cui::View2D view) @local
 {
 	ui_graph(ui, { .graph = VIEW, .at = view.pan, .value = view.scale() });
+}
+
+fn void ui_graph_collapse(cui::Ui* ui, usz node) @local
+{
+	ui_graph(ui, { .graph = COLLAPSE, .target = (sz)node });
+}
+
+fn void ui_graph_group_move(cui::Ui* ui, usz group, Vec2 delta, bool resize, bool done) @local
+{
+	ui_graph(ui, { .graph = GROUP_MOVE, .index = group, .at = delta, .item = resize ? 1 : 0, .flag = done });
+}
+
+fn void ui_graph_group_select(cui::Ui* ui, usz group, cui::SelectMode mode) @local
+{
+	ui_graph(ui, { .graph = GROUP_SELECT, .index = group, .item = (usz)mode.ordinal });
 }
 
 <*

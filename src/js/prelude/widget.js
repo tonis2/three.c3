@@ -103,7 +103,7 @@ const VALUES = [
 	// A node graph's data and view, and a context menu's entries and opening
 	// point: moving a node, wiring it, panning and opening the menu are all
 	// patches, never a rebuild of the editors on the cards.
-	'nodes', 'ports', 'wires', 'view', 'items', 'at',
+	'nodes', 'ports', 'wires', 'groups', 'view', 'items', 'at',
 ];
 const VALUE = new Set(VALUES);
 
@@ -114,7 +114,7 @@ const HANDLER = new Set([
 	'onClick', 'onChange', 'onCommit', 'onSubmit', 'onSelect', 'onToggle', 'onHover',
 	'onConfirm', 'onDismiss', 'onChoose', 'onPointer',
 	'onBox', 'onMove', 'canConnect', 'onConnect', 'onDisconnect', 'onWireSelect', 'onWireDropped',
-	'onContext', 'onCommand', 'onAddRequest', 'onView',
+	'onContext', 'onCommand', 'onAddRequest', 'onView', 'onCollapse', 'onGroupMove', 'onGroupSelect',
 	'onRowToggle', 'onRowContext',
 ]);
 
@@ -172,6 +172,8 @@ const SCHEMA = {
 	nodeCard: { container: true, number: 'node' },
 	portRow: { container: true, number: 'port' },
 	contextMenu: { list: 'items', bool: 'open', fn: 'onChoose' },
+	tooltip: { container: true, text: true },
+	dragFloat: { text: true, number: 'value', fn: 'onChange' },
 };
 
 // The nine anchors, spelled the way a person says them. `'top-left'`,
@@ -387,6 +389,8 @@ export class NodeGraph extends Node { constructor(...args) { super('nodeGraph', 
 export class NodeCard extends Node { constructor(...args) { super('nodeCard', args); } }
 export class PortRow extends Node { constructor(...args) { super('portRow', args); } }
 export class ContextMenu extends Node { constructor(...args) { super('contextMenu', args); } }
+export class Tooltip extends Node { constructor(...args) { super('tooltip', args); } }
+export class DragFloat extends Node { constructor(...args) { super('dragFloat', args); } }
 
 // What a card is made of, since every interface here is made of cards: a
 // background behind a padded column, sized to what is in it.
@@ -779,6 +783,7 @@ function sameShape(a, b) {
 // What changed, as the `patch` calls that write it. Only reached when the two
 // trees have the same shape, so walking them in step is safe.
 function changes(a, b, out) {
+	if (a === null || b === null) return;
 	let fields = null;
 	for (const name of VALUES) {
 		const next = b[name];
@@ -884,4 +889,5 @@ export const nodes = {
 	Button, Checkbox, Slider, Select, Tree, TextField,
 	ConfirmDialog, MenuBar, FileBrowser, Dialog,
 	NodeGraph, NodeCard, PortRow, ContextMenu,
+	Tooltip, DragFloat,
 };

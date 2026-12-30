@@ -168,3 +168,62 @@ fn void a_right_click_names_what_it_landed_on() @test
 		test::@check(hit == `"node:1"`, "the right click landed on %s", hit);
 	};
 }
+
+fn void theme_drag_float_tooltip_groups_and_collapse() @test
+{
+	@with_panel_js(; three::Renderer* renderer, three::JsRuntime* run)
+	{
+		@ok(run, `
+			three.ui.setTheme({ surface: 0x15181e, panel: 0x1b1f27, accent: 0x4f8cff, radius: 8, textSize: 12 });
+			const { NodeGraph, NodeCard, DragFloat, Tooltip, Column } = three.ui;
+			globalThis.s2 = {
+				val: 4,
+				nodes: [{ pos: [20, 20], title: 'N', collapsed: false }],
+				ports: [{ node: 0, output: true, label: 'out', color: 0x4f8cff }],
+				wires: [],
+				groups: [{ pos: [10, 120], size: [260, 140], title: 'Grp', color: 0x4f8cff }],
+				collapsed: 0,
+				groupMoves: 0,
+				groupResizes: 0,
+			};
+			class Demo extends three.Widget {
+				render() {
+					const s = globalThis.s2;
+					return new Column({},
+						new Tooltip('Adjust steps', new DragFloat({ key: 'df', label: 'steps', value: s.val, min: 1, max: 20, step: 1, size: [180, 24], onChange: (v) => { s.val = v; } })),
+						new NodeGraph({
+							key: 'g2', size: [500, 340], dots: true,
+							nodes: s.nodes, ports: s.ports, wires: s.wires, groups: s.groups,
+							onCollapse: (ni) => { s.collapsed++; s.nodes = s.nodes.map((n, i) => i === ni ? { ...n, collapsed: !n.collapsed } : n); },
+							onGroupMove: (gi, dx, dy, resize) => {
+								if (resize) { s.groupResizes++; s.groups = s.groups.map((g, i) => i === gi ? { ...g, size: [g.size[0] + dx, g.size[1] + dy] } : g); }
+								else { s.groupMoves++; s.groups = s.groups.map((g, i) => i === gi ? { ...g, pos: [g.pos[0] + dx, g.pos[1] + dy] } : g); }
+							},
+						}, new NodeCard(0)),
+					);
+				}
+			}
+			globalThis.demo = Demo.mount();
+		`);
+		run.tick(0);
+		laid_out(renderer);
+
+		// DragFloat sits at top-left (y in 0..24); click and drag right to raise value.
+		drag(run, renderer, "90, 12", "150, 12", 16);
+		String dfv = @answer(run, `return globalThis.s2.val;`);
+		defer dfv.free(mem);
+		test::@check(dfv != "4", "DragFloat value changed on drag, got %s", dfv);
+
+		// Collapse chevron is at graph-local (10+20, 12+20) => canvas offset y=24 -> (30, 56).
+		drag(run, renderer, "30, 56", "30, 56", 120);
+		String col = @answer(run, `return globalThis.s2.collapsed + ':' + globalThis.s2.nodes[0].collapsed;`);
+		defer col.free(mem);
+		test::@check(col == `"1:true"`, "collapse toggled: %s", col);
+
+		// Group header at graph y=120..148 -> screen y=144..172; drag moves it.
+		drag(run, renderer, "60, 156", "100, 176", 220);
+		String gm = @answer(run, `return globalThis.s2.groupMoves > 0;`);
+		defer gm.free(mem);
+		test::@check(gm == "true", "group header drag fired onGroupMove");
+	};
+}
