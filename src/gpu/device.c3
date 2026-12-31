@@ -188,6 +188,8 @@ struct GpuLimits
 	uint max_per_stage_storage_images;
 	uint[3] max_compute_workgroup_size;
 	uint max_image_dimension_2d;
+	// `VK_KHR_video_decode_h264` hardware H.264 decode queue available on this device.
+	bool video_decode_h264;
 	uint vendor_id;
 	// True for tile-based GPUs (Adreno, Mali, PowerVR, Apple TBDR) where tile
 	// traffic, transient MSAA resolves, and LRZ matter more than desktop heuristics.
@@ -280,6 +282,7 @@ struct Gpu
 	vk::PhysicalDevice pdevice;
 	vk::Device handle;
 	vk::DeviceQueue graphics;
+	vk::DeviceQueue video_decode;
 	vk::MemoryAllocator allocator;
 	GpuLimits limits;
 	// Whether validation is *running*, not whether it was asked for. A machine
@@ -669,6 +672,46 @@ fn Gpu? Gpu.init(&self, vk::Instance instance, vk::SurfaceKHR surface, bool vali
 		&& device_extension_present(selection.device, "VK_EXT_fragment_density_map");
 	if (has_density_map) extensions.push("VK_EXT_fragment_density_map");
 
+	int video_decode_qf = -1;
+	bool has_video_ext = vk::getPhysicalDeviceQueueFamilyProperties2 != null
+		&& device_extension_present(selection.device, "VK_KHR_video_queue")
+		&& device_extension_present(selection.device, "VK_KHR_video_decode_queue")
+		&& device_extension_present(selection.device, "VK_KHR_video_decode_h264");
+	if (has_video_ext)
+	{
+		@pool()
+		{
+			uint qf_count = 0;
+			vk::getPhysicalDeviceQueueFamilyProperties2(self.pdevice, &qf_count, null);
+			if (qf_count > 0)
+			{
+				vk::QueueFamilyProperties2[] qfps = alloc::new_array(tmem, vk::QueueFamilyProperties2, (sz)qf_count);
+				vk::QueueFamilyVideoPropertiesKHR[] qfvs = alloc::new_array(tmem, vk::QueueFamilyVideoPropertiesKHR, (sz)qf_count);
+				for (uint i = 0; i < qf_count; i++)
+				{
+					qfvs[i] = { .sType = STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR };
+					qfps[i] = { .sType = STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2, .pNext = &qfvs[i] };
+				}
+				vk::getPhysicalDeviceQueueFamilyProperties2(self.pdevice, &qf_count, qfps.ptr);
+				for (uint i = 0; i < qf_count; i++)
+				{
+					bool is_decode = ((uint)qfps[i].queueFamilyProperties.queueFlags & (uint)vk::QueueFlagBits.QUEUE_VIDEO_DECODE_BIT_KHR) != 0;
+					bool is_h264 = ((uint)qfvs[i].videoCodecOperations & (uint)vk::VideoCodecOperationFlagBitsKHR.VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) != 0;
+					if (is_decode && is_h264)
+					{
+						video_decode_qf = (int)i;
+						break;
+					}
+				}
+			}
+		};
+		if (video_decode_qf >= 0)
+		{
+			push_missing(&extensions, { "VK_KHR_video_queue", "VK_KHR_video_decode_queue", "VK_KHR_video_decode_h264" });
+			self.video_decode = { .index = (uint)video_decode_qf };
+		}
+	}
+
 	// Through properties2 rather than the v1 call, because that is the only way to
 	// reach `maxPushDescriptors`. A device without VK_KHR_push_descriptor walks
 	// past the struct it has never heard of and leaves it as it was, so the zero
@@ -809,6 +852,7 @@ fn Gpu? Gpu.init(&self, vk::Instance instance, vk::SurfaceKHR surface, bool vali
 		.max_per_stage_storage_images = properties.limits.maxPerStageDescriptorStorageImages,
 		.max_compute_workgroup_size = properties.limits.maxComputeWorkGroupSize,
 		.max_image_dimension_2d = properties.limits.maxImageDimension2D,
+		.video_decode_h264 = video_decode_qf >= 0,
 		.vendor_id = properties.vendorID,
 		.is_tiler = is_tiler_vendor(properties.vendorID),
 		.device_name = properties.deviceName,
@@ -819,10 +863,19 @@ fn Gpu? Gpu.init(&self, vk::Instance instance, vk::SurfaceKHR surface, bool vali
 	if (!self.limits.push_descriptor) return NO_PUSH_DESCRIPTOR~;
 	if (!self.limits.shader_draw_parameters) return NO_SHADER_DRAW_PARAMETERS~;
 
-	vk::DeviceQueueCreateInfo queue_info = vk::deviceQueueCreateInfo().setQueueFamilyIndex(self.graphics.index)
-		.setQueuePriorities({ 1.0 });
+	float[1] queue_prio = { 1.0 };
+	vk::DeviceQueueCreateInfo[2] queue_infos;
+	queue_infos[0] = vk::deviceQueueCreateInfo().setQueueFamilyIndex(self.graphics.index)
+		.setQueuePriorities(queue_prio[..]);
+	uint queue_count = 1;
+	if (self.limits.video_decode_h264 && self.video_decode.index != self.graphics.index)
+	{
+		queue_infos[1] = vk::deviceQueueCreateInfo().setQueueFamilyIndex(self.video_decode.index)
+			.setQueuePriorities(queue_prio[..]);
+		queue_count = 2;
+	}
 
-	self.handle = vk::deviceCreateInfo().setQueueCreateInfos({ queue_info })
+	self.handle = vk::deviceCreateInfo().setQueueCreateInfos(queue_infos[:queue_count])
 		.setEnabledExtensionNames(extensions.array_view())
 		.setNext(&features)
 		.build(self.pdevice)!;
@@ -831,6 +884,10 @@ fn Gpu? Gpu.init(&self, vk::Instance instance, vk::SurfaceKHR surface, bool vali
 	vk::loadDeviceCommands(self.handle);
 
 	self.graphics.handle = self.handle.getQueue(self.graphics.index);
+	if (self.limits.video_decode_h264)
+	{
+		self.video_decode.handle = self.handle.getQueue(self.video_decode.index);
+	}
 
 	// Before anything builds a pipeline, and after the device exists.
 	// `properties` is the one already read above; asking the physical device a
@@ -1023,6 +1080,7 @@ fn void Gpu.report(&self)
 		self.limits.max_set_update_after_bind_samplers
 	);
 	io::printfn("  textureTableSize     %d", self.limits.texture_table_size());
+	io::printfn("  videoDecodeH264      %s", self.limits.video_decode_h264);
 	if (self.limits.fragment_density_map)
 	{
 		io::printfn("  fragmentDensityMap   texels %dx%d to %dx%d",
