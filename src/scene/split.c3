@@ -270,6 +270,7 @@ fn uint? Assets.split_mesh(&self, Gpu* gpu, AssetId id, uint mesh, List{MeshPiec
 		bool has_normals = (usz)geometry.normals.len() == vertices;
 		bool has_uvs     = (usz)geometry.uvs.len() == vertices;
 		bool has_colors  = (usz)geometry.colors.len() == vertices;
+		bool has_masks   = (usz)geometry.mask_colors.len() == vertices;
 
 		for (uint p = 0; p < count; p++)
 		{
@@ -277,6 +278,7 @@ fn uint? Assets.split_mesh(&self, Gpu* gpu, AssetId id, uint mesh, List{MeshPiec
 			piece.normals.clear();
 			piece.uvs.clear();
 			piece.colors.clear();
+			piece.mask_colors.clear();
 			piece.indices.clear();
 
 			for (usz t = 0; t < triangles; t++)
@@ -300,6 +302,7 @@ fn uint? Assets.split_mesh(&self, Gpu* gpu, AssetId id, uint mesh, List{MeshPiec
 						if (has_normals) piece.normals.push(geometry.normals[(sz)vertex]);
 						if (has_uvs) piece.uvs.push(geometry.uvs[(sz)vertex]);
 						if (has_colors) piece.colors.push(geometry.colors[(sz)vertex]);
+						if (has_masks) piece.mask_colors.push(geometry.mask_colors[(sz)vertex]);
 					}
 					piece.indices.push(moved_to[vertex]);
 				}

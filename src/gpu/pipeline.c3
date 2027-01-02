@@ -156,6 +156,11 @@ const uint FLAG_UV_V_DOWN                   = 8192;
 const uint FLAG_BLENDED                     = 16384;
 
 <*
+ The mesh carries a dedicated `COLOR_1` vertex-mask stream in `draw.mask_colors`.
+*>
+const uint FLAG_HAS_MASK_COLORS             = 32768;
+
+<*
  `Instance.pose` is an offset in matrices with a selector in its top bit.
 
  Set means this frame's live palette — a character posed from its bone nodes, so
@@ -674,6 +679,9 @@ struct DrawRecord
 	// or zero. Read under `FLAG_HAS_TANGENTS` only. Last in the record so that no
 	// offset a hand-written shader may have counted on has moved.
 	Vec4* tangents;
+	// glTF's COLOR_1 vertex-mask stream, or zero. Read under `FLAG_HAS_MASK_COLORS`
+	// so `COLOR_0` can carry an albedo tint simultaneously.
+	Vec4* mask_colors;
 }
 
 struct MeshPush
@@ -867,10 +875,9 @@ $assert @layout_matches(
 // every offset in the module rather than fail. `Instance` is in `scene/scene.c3`.
 $assert MeshPush::size == 24 : "the push block no longer matches the layout documented above";
 $assert ShadowPush::size == 96 : "the shadow push block moved off its pinned size";
-// 416 bytes: the last field is a pointer, so it sits at the next eight-byte
-// boundary after `relief` ends at 404 and the four bytes between are padding —
-// not a field and not part of the wire format, which is why the new field is last.
-$assert DrawRecord::size == 416 : "DrawRecord moved off its pinned size";
+// 424 bytes: `mask_colors` is appended after `tangents` (408..416) so no prior
+// wire offset moved.
+$assert DrawRecord::size == 424 : "DrawRecord moved off its pinned size";
 $assert FrameBlock::size == 632 : "FrameBlock moved off its pinned size";
 $assert Light::size == 80 : "Light moved off its pinned size";
 $assert Instance::size == 184 : "Instance moved off its pinned size";
@@ -1008,6 +1015,7 @@ const PushFieldLayout[*] DRAW_RECORD_FIELDS = {
 	{ "material_rows", 384, 4 },
 	{ "relief", 388, 16 },
 	{ "tangents", 408, 8 },
+	{ "mask_colors", 416, 8 },
 };
 
 <*

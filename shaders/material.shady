@@ -1228,13 +1228,7 @@ fn float4 mesh_fragment(VertexOutput input, bool front_facing)
 	}
 
 	s.vertex_color = input.vertex_color;
-	// The mask reading of the same varying, and the one place the two differ: a
-	// mesh with no COLOR_0 has painted nothing, so every weight read off it is 0
-	// while `vertex_color` stays white. A body reads this one for a painted
-	// weight and `vertex_color` for a tint.
-	s.vertex_mask = (draw.flags & FLAG_HAS_COLORS) != 0
-		? input.vertex_color
-		: float4(0.0, 0.0, 0.0, 0.0);
+	s.vertex_mask = input.vertex_mask;
 	s.variant = min(input.variant, draw.material_rows - 1u);
 	s.uniforms = material_uniforms();
 	s.textures = material_textures();

@@ -124,6 +124,10 @@ fn void mesh_vertex(VertexIn input, out VertexOutput output)
 	float4 vertex_color = float4(1.0, 1.0, 1.0, 1.0);
 	if ((draw.flags & FLAG_HAS_COLORS) != 0) vertex_color = draw.colors[input.vid];
 
+	float4 vertex_mask = float4(0.0, 0.0, 0.0, 0.0);
+	if ((draw.flags & FLAG_HAS_MASK_COLORS) != 0) vertex_mask = draw.mask_colors[input.vid];
+	else if ((draw.flags & FLAG_HAS_COLORS) != 0) vertex_mask = vertex_color;
+
 	// The bind pose, kept before either skinning path runs: this is what
 	// `Vertex.local` hands a body, so a displacement sized by the mesh's own
 	// length does not slide across the surface when the character moves.
@@ -222,6 +226,7 @@ fn void mesh_vertex(VertexIn input, out VertexOutput output)
 	output.color = v.color;
 	if (MATERIAL_BUILT_IN) output.color = float4(srgb_to_linear(v.color.rgb), v.color.a);
 	output.vertex_color = v.vertex_color;
+	output.vertex_mask = vertex_mask;
 	output.variant = v.variant;
 	output.mat_anim = instance.mat_anim;
 	// Straight from the gather and not recomputed: a body may write `v.origin`.

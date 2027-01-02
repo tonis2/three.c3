@@ -38,7 +38,10 @@ import three;
 import three_tests::device;
 import vk;
 import image;
+import image::png;
+import gltf;
 import std::core::test;
+import std::io::file;
 import std::math;
 
 const String FIXTURE = "test/fixtures/layered.glb";
@@ -2110,4 +2113,208 @@ fn void instantiate_parallax_option_and_bump_getter() @test
 			answer
 		);
 	};
+}
+
+fn void height_blend_and_detail_texture_modulate_layer_weight() @test
+{
+	@with_js_gpu(; three::JsRuntime* run)
+	{
+		String answer = script(run, "heightBlend and detailTexture shader & GPU check", `
+			const baseHeight = new three.DataTexture(new Uint8Array([
+				255, 255, 255, 255,
+				0,   0,   0,   255,
+			]), 2, 1, { colorSpace: three.LinearSRGBColorSpace });
+			const detailTex = new three.DataTexture(new Uint8Array([
+				200, 200, 200, 255,
+				50,  50,  50,  255,
+			]), 2, 1, { colorSpace: three.LinearSRGBColorSpace });
+			const maskTex = new three.DataTexture(new Uint8Array([
+				128, 128, 128, 255,
+			]), 1, 1, { colorSpace: three.LinearSRGBColorSpace });
+			const mat = new three.LayeredMaterial({
+				name: "hb_test",
+				height: baseHeight,
+				bump: { strength: 0, distance: 0 },
+				mask: maskTex,
+				layers: [{
+					name: "moss",
+					tint: [1, 0, 0],
+					mask: "r",
+					heightBlend: 0.9,
+					heightOffset: -0.05,
+					detailTexture: detailTex,
+					detailStrength: 0.4,
+					detailUvScale: 2,
+					detailUvOffset: [0.25, 0],
+				}],
+			});
+			const badHb = (() => {
+				try {
+					new three.LayeredMaterial({ layers: [{ tint: [1, 0, 0], heightBlend: 2 }] });
+					return "";
+				} catch (e) { return e.message; }
+			})();
+			const badAttr = (() => {
+				try {
+					new three.LayeredMaterial({ layers: [{ tint: [1, 0, 0], maskSource: "vertexColor", maskAttribute: "COLOR_9" }] });
+					return "";
+				} catch (e) { return e.message; }
+			})();
+			const scene = new three.Scene();
+			scene.ambient = 0xffffff;
+			const quad = new three.Mesh(new three.PlaneGeometry(4, 2), mat);
+			scene.add(quad);
+			three.camera.lookAt(0, 0, 0);
+			three.camera.orbit(0, 0, 3);
+			three.render(scene);
+			return JSON.stringify({
+				hasBaseHeight: mat.fragment.includes("float hb_base = s.textures.base_height_map.Sample(s.uv).r;"),
+				hasDetail: mat.fragment.includes("layer0_detail.Sample(s.uv * float2(2.0, 2.0) + float2(0.25, 0.0)).r"),
+				hasBlend: mat.fragment.includes("smoothstep(0.0, 0.02, hb_m0)") && mat.fragment.includes("smoothstep(0.95, 1.0, hb_m0)"),
+				jsonHb: mat.layers[0].toJSON().heightBlend,
+				jsonOff: mat.layers[0].toJSON().heightOffset,
+				jsonDet: mat.layers[0].toJSON().detailStrength,
+				badHb,
+				badAttr,
+			});
+		`)!!;
+		defer answer.free(mem);
+
+		test::@check(answer.contains(`\"hasBaseHeight\":true`), "expected distance-consistent hb_base sample: %s", answer);
+		test::@check(answer.contains(`\"hasDetail\":true`), "expected detailTexture transform sample: %s", answer);
+		test::@check(answer.contains(`\"hasBlend\":true`), "expected endpoint-clamped Mishkinis height blend: %s", answer);
+		test::@check(answer.contains(`\"jsonHb\":0.9`) && answer.contains(`\"jsonOff\":-0.05`) && answer.contains(`\"jsonDet\":0.4`), "expected LayerView toJSON fields: %s", answer);
+		test::@check(answer.contains("heightBlend wants a number from 0 to 1"), "expected invalid heightBlend rejected: %s", answer);
+		test::@check(answer.contains("maskAttribute is 'COLOR_9'"), "expected invalid maskAttribute rejected: %s", answer);
+
+		image::Image shot = run.renderer.capture()!!;
+		defer shot.free();
+		// Left half (baseHeight=1) resists the red overlay (bright neutral gray),
+		// right half (baseHeight=0) accepts it (strong red > green).
+		sz left_off = ((sz)(H / 2) * (sz)W + (sz)(W / 3)) * 4;
+		sz right_off = ((sz)(H / 2) * (sz)W + (sz)(2 * W / 3)) * 4;
+		int left_rg = (int)shot.pixels[left_off] - (int)shot.pixels[left_off + 1];
+		int right_rg = (int)shot.pixels[right_off] - (int)shot.pixels[right_off + 1];
+		test::@check(
+			right_rg > left_rg + 40,
+			"expected low base-height side (%d) to accept more red overlay than high base-height side (%d)",
+			right_rg, left_rg
+		);
+	};
+}
+
+fn void color0_tint_and_color1_mask_coexist_on_layered_mesh() @test
+{
+	String in_glb = "build/test_dual_color_layers.glb";
+	String out_glb = "build/test_dual_color_layers_roundtrip.glb";
+	defer (void)file::delete(in_glb);
+	defer (void)file::delete(out_glb);
+
+	{
+		gltf::GltfBuilder builder = gltf::builder();
+		defer builder.free();
+
+		char[4] px = { 128, 128, 128, 255 };
+		image::Image img = { .width = 1, .height = 1, .bit_depth = 8, .format = image::PixelFormat.RGBA, .pixels = px[..] };
+		char[] png_bytes = png::save_bytes(&img, mem)!!;
+		defer mem::free(png_bytes);
+		uint det_img = builder.add_image("detail", png_bytes, gltf::ImageType.IMAGE_PNG);
+		uint det_tex = builder.add_texture(det_img);
+
+		uint mat = builder.add_material("dual_mat", base_color: { 1, 1, 1, 1 });
+		uint stack = builder.add_material_layers(mat, gltf::texture_ref(-1));
+		gltf::WriteMaterialLayer layer = gltf::material_layer("overlay_red");
+		layer.baseColorFactor = { 1, 0, 0, 1 };
+		layer.mask.source = gltf::LayerMaskSource.VERTEX_COLOR;
+		layer.mask.attribute = "COLOR_1";
+		layer.mask.channel = gltf::LayerMaskChannel.R;
+		layer.height_blend = 0.75;
+		layer.height_offset = -0.05;
+		layer.detailTexture = gltf::texture_ref((int)det_tex);
+		layer.detail_strength = 0.4;
+		builder.add_layer(stack, layer);
+
+		Vec3[8] pos = {
+			{ -1.5, -0.75, 0 }, { 0, -0.75, 0 }, { 0, 0.75, 0 }, { -1.5, 0.75, 0 },
+			{ 0, -0.75, 0 },    { 1.5, -0.75, 0 }, { 1.5, 0.75, 0 }, { 0, 0.75, 0 },
+		};
+		Vec3[8] norm = {
+			{ 0, 0, 1 }, { 0, 0, 1 }, { 0, 0, 1 }, { 0, 0, 1 },
+			{ 0, 0, 1 }, { 0, 0, 1 }, { 0, 0, 1 }, { 0, 0, 1 },
+		};
+		Vec2[8] uv = {
+			{ 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 },
+			{ 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 },
+		};
+		Vec4[8] col0 = {
+			{ 0, 1, 0, 1 }, { 0, 1, 0, 1 }, { 0, 1, 0, 1 }, { 0, 1, 0, 1 },
+			{ 0, 1, 0, 1 }, { 0, 1, 0, 1 }, { 0, 1, 0, 1 }, { 0, 1, 0, 1 },
+		};
+		Vec4[8] col1 = {
+			{ 0, 0, 0, 1 }, { 0, 0, 0, 1 }, { 0, 0, 0, 1 }, { 0, 0, 0, 1 },
+			{ 1, 0, 0, 1 }, { 1, 0, 0, 1 }, { 1, 0, 0, 1 }, { 1, 0, 0, 1 },
+		};
+		uint[12] idx = { 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7 };
+
+		gltf::WriteAttribute[5] attrs = {
+			{ .name = "POSITION", .accessor = builder.add_positions(pos[..]) },
+			{ .name = "NORMAL", .accessor = builder.add_vec3(norm[..]) },
+			{ .name = "TEXCOORD_0", .accessor = builder.add_vec2(uv[..]) },
+			{ .name = "COLOR_0", .accessor = builder.add_vec4(col0[..]) },
+			{ .name = "COLOR_1", .accessor = builder.add_vec4(col1[..]) },
+		};
+		uint mesh = builder.add_mesh("dual_quad");
+		builder.add_primitive(mesh, attrs[..], (int)builder.add_indices(idx[..]), (int)mat);
+		builder.add_root(builder.add_node("dual_quad", mesh: (int)mesh));
+		builder.save_glb(in_glb)!!;
+	}
+
+	@with_js_gpu(; three::JsRuntime* run)
+	{
+		String answer = script(run, "dual COLOR_0 tint + COLOR_1 mask render and export", `
+			const asset = three.load("build/test_dual_color_layers.glb");
+			const scene = new three.Scene();
+			scene.ambient = 0xffffff;
+			const root = asset.instantiate({ materials: true });
+			scene.add(root);
+			three.camera.lookAt(0, 0, 0);
+			three.camera.orbit(0, 0, 3);
+			three.render(scene);
+			scene.export("build/test_dual_color_layers_roundtrip.glb");
+			return JSON.stringify({ drawn: three.stats().drawCalls });
+		`)!!;
+		defer answer.free(mem);
+
+		image::Image shot = run.renderer.capture()!!;
+		defer shot.free();
+		sz left_off = ((sz)(H / 2) * (sz)W + (sz)(W / 3)) * 4;
+		sz right_off = ((sz)(H / 2) * (sz)W + (sz)(2 * W / 3)) * 4;
+		test::@check(
+			shot.pixels[left_off + 1] > shot.pixels[left_off] + 60,
+			"expected unmasked left quad to keep green COLOR_0 tint, got rgb=(%d,%d,%d)",
+			shot.pixels[left_off], shot.pixels[left_off + 1], shot.pixels[left_off + 2]
+		);
+		test::@check(
+			shot.pixels[right_off] > shot.pixels[right_off + 1] + 60,
+			"expected COLOR_1-masked right quad to draw red overlay, got rgb=(%d,%d,%d)",
+			shot.pixels[right_off], shot.pixels[right_off + 1], shot.pixels[right_off + 2]
+		);
+	};
+
+	gltf::GltfStream stream = gltf::open(out_glb)!!;
+	defer stream.close();
+	test::@check(stream.gltf.meshes.len() >= 1, "expected exported mesh");
+	gltf::Primitive prim = stream.gltf.meshes[0].primitives[0];
+	test::@check(prim.attributes.has_key("COLOR_0"), "expected COLOR_0 preserved on export");
+	test::@check(prim.attributes.has_key("COLOR_1"), "expected COLOR_1 preserved on export");
+	sz mat_idx = prim.attributes.get("material")!!;
+	gltf::Material* m = stream.gltf.materials.get_ref(mat_idx);
+	test::@check(m.has_layers() && m.layers_ext.layers.len() == 1, "expected exported layer stack");
+	gltf::MaterialLayer l = m.layers_ext.layers[0];
+	test::@check(l.mask.source == gltf::LayerMaskSource.VERTEX_COLOR, "expected VERTEX_COLOR mask");
+	test::@check(l.mask.attribute == "COLOR_1", "expected COLOR_1 mask attribute, got '%s'", l.mask.attribute);
+	test::@check(math::abs(l.height_blend - 0.75f) < 1e-4f, "expected heightBlend round-trip");
+	test::@check(math::abs(l.height_offset - (-0.05f)) < 1e-4f, "expected heightOffset round-trip");
+	test::@check(l.detailTexture.source >= 0, "expected detailTexture round-trip");
+	test::@check(math::abs(l.detail_strength - 0.4f) < 1e-4f, "expected detailStrength round-trip");
 }

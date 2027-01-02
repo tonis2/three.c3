@@ -161,7 +161,7 @@ struct_field Instance.pose_t offset=156 size=4
 struct_field Instance.morph offset=160 size=4
 struct_field Instance.lightmap offset=164 size=16
 struct_field Instance.mat_anim offset=180 size=4
-struct Draw size=416 stride=416
+struct Draw size=424 stride=424
 struct_field Draw.positions offset=0 size=8
 struct_field Draw.normals offset=8 size=8
 struct_field Draw.uvs offset=16 size=8
@@ -185,6 +185,7 @@ struct_field Draw.texture_index offset=288 size=96
 struct_field Draw.material_rows offset=384 size=4
 struct_field Draw.relief offset=388 size=16
 struct_field Draw.tangents offset=408 size=8
+struct_field Draw.mask_colors offset=416 size=8
 struct SkinnedVertex size=24 stride=24
 struct_field SkinnedVertex.position offset=0 size=12
 struct_field SkinnedVertex.normal offset=12 size=12
@@ -271,7 +272,7 @@ struct_field Instance.pose_t offset=156 size=4
 struct_field Instance.morph offset=160 size=4
 struct_field Instance.lightmap offset=164 size=16
 struct_field Instance.mat_anim offset=180 size=4
-struct Draw size=416 stride=416
+struct Draw size=424 stride=424
 struct_field Draw.positions offset=0 size=8
 struct_field Draw.normals offset=8 size=8
 struct_field Draw.uvs offset=16 size=8
@@ -295,6 +296,7 @@ struct_field Draw.texture_index offset=288 size=96
 struct_field Draw.material_rows offset=384 size=4
 struct_field Draw.relief offset=388 size=16
 struct_field Draw.tangents offset=408 size=8
+struct_field Draw.mask_colors offset=416 size=8
 struct SkinnedVertex size=24 stride=24
 struct_field SkinnedVertex.position offset=0 size=12
 struct_field SkinnedVertex.normal offset=12 size=12
@@ -367,7 +369,7 @@ struct_field Instance.pose_t offset=156 size=4
 struct_field Instance.morph offset=160 size=4
 struct_field Instance.lightmap offset=164 size=16
 struct_field Instance.mat_anim offset=180 size=4
-struct Draw size=416 stride=416
+struct Draw size=424 stride=424
 struct_field Draw.positions offset=0 size=8
 struct_field Draw.normals offset=8 size=8
 struct_field Draw.uvs offset=16 size=8
@@ -391,6 +393,7 @@ struct_field Draw.texture_index offset=288 size=96
 struct_field Draw.material_rows offset=384 size=4
 struct_field Draw.relief offset=388 size=16
 struct_field Draw.tangents offset=408 size=8
+struct_field Draw.mask_colors offset=416 size=8
 struct SkinnedVertex size=24 stride=24
 struct_field SkinnedVertex.position offset=0 size=12
 struct_field SkinnedVertex.normal offset=12 size=12
@@ -464,7 +467,7 @@ struct_field Instance.pose_t offset=156 size=4
 struct_field Instance.morph offset=160 size=4
 struct_field Instance.lightmap offset=164 size=16
 struct_field Instance.mat_anim offset=180 size=4
-struct Draw size=416 stride=416
+struct Draw size=424 stride=424
 struct_field Draw.positions offset=0 size=8
 struct_field Draw.normals offset=8 size=8
 struct_field Draw.uvs offset=16 size=8
@@ -488,6 +491,7 @@ struct_field Draw.texture_index offset=288 size=96
 struct_field Draw.material_rows offset=384 size=4
 struct_field Draw.relief offset=388 size=16
 struct_field Draw.tangents offset=408 size=8
+struct_field Draw.mask_colors offset=416 size=8
 struct SkinnedVertex size=24 stride=24
 struct_field SkinnedVertex.position offset=0 size=12
 struct_field SkinnedVertex.normal offset=12 size=12
@@ -563,7 +567,7 @@ struct_field Instance.pose_t offset=156 size=4
 struct_field Instance.morph offset=160 size=4
 struct_field Instance.lightmap offset=164 size=16
 struct_field Instance.mat_anim offset=180 size=4
-struct Draw size=416 stride=416
+struct Draw size=424 stride=424
 struct_field Draw.positions offset=0 size=8
 struct_field Draw.normals offset=8 size=8
 struct_field Draw.uvs offset=16 size=8
@@ -587,6 +591,7 @@ struct_field Draw.texture_index offset=288 size=96
 struct_field Draw.material_rows offset=384 size=4
 struct_field Draw.relief offset=388 size=16
 struct_field Draw.tangents offset=408 size=8
+struct_field Draw.mask_colors offset=416 size=8
 struct SkinnedVertex size=24 stride=24
 struct_field SkinnedVertex.position offset=0 size=12
 struct_field SkinnedVertex.normal offset=12 size=12
@@ -666,7 +671,7 @@ struct_field Instance.pose_t offset=156 size=4
 struct_field Instance.morph offset=160 size=4
 struct_field Instance.lightmap offset=164 size=16
 struct_field Instance.mat_anim offset=180 size=4
-struct Draw size=416 stride=416
+struct Draw size=424 stride=424
 struct_field Draw.positions offset=0 size=8
 struct_field Draw.normals offset=8 size=8
 struct_field Draw.uvs offset=16 size=8
@@ -690,6 +695,7 @@ struct_field Draw.texture_index offset=288 size=96
 struct_field Draw.material_rows offset=384 size=4
 struct_field Draw.relief offset=388 size=16
 struct_field Draw.tangents offset=408 size=8
+struct_field Draw.mask_colors offset=416 size=8
 struct SkinnedVertex size=24 stride=24
 struct_field SkinnedVertex.position offset=0 size=12
 struct_field SkinnedVertex.normal offset=12 size=12
@@ -766,7 +772,7 @@ struct_field Instance.pose_t offset=156 size=4
 struct_field Instance.morph offset=160 size=4
 struct_field Instance.lightmap offset=164 size=16
 struct_field Instance.mat_anim offset=180 size=4
-struct Draw size=416 stride=416
+struct Draw size=424 stride=424
 struct_field Draw.positions offset=0 size=8
 struct_field Draw.normals offset=8 size=8
 struct_field Draw.uvs offset=16 size=8
@@ -790,6 +796,7 @@ struct_field Draw.texture_index offset=288 size=96
 struct_field Draw.material_rows offset=384 size=4
 struct_field Draw.relief offset=388 size=16
 struct_field Draw.tangents offset=408 size=8
+struct_field Draw.mask_colors offset=416 size=8
 struct SkinnedVertex size=24 stride=24
 struct_field SkinnedVertex.position offset=0 size=12
 struct_field SkinnedVertex.normal offset=12 size=12
@@ -870,7 +877,7 @@ struct_field Instance.pose_t offset=156 size=4
 struct_field Instance.morph offset=160 size=4
 struct_field Instance.lightmap offset=164 size=16
 struct_field Instance.mat_anim offset=180 size=4
-struct Draw size=416 stride=416
+struct Draw size=424 stride=424
 struct_field Draw.positions offset=0 size=8
 struct_field Draw.normals offset=8 size=8
 struct_field Draw.uvs offset=16 size=8
@@ -894,6 +901,7 @@ struct_field Draw.texture_index offset=288 size=96
 struct_field Draw.material_rows offset=384 size=4
 struct_field Draw.relief offset=388 size=16
 struct_field Draw.tangents offset=408 size=8
+struct_field Draw.mask_colors offset=416 size=8
 struct SkinnedVertex size=24 stride=24
 struct_field SkinnedVertex.position offset=0 size=12
 struct_field SkinnedVertex.normal offset=12 size=12
@@ -970,7 +978,7 @@ struct_field Instance.pose_t offset=156 size=4
 struct_field Instance.morph offset=160 size=4
 struct_field Instance.lightmap offset=164 size=16
 struct_field Instance.mat_anim offset=180 size=4
-struct Draw size=416 stride=416
+struct Draw size=424 stride=424
 struct_field Draw.positions offset=0 size=8
 struct_field Draw.normals offset=8 size=8
 struct_field Draw.uvs offset=16 size=8
@@ -994,6 +1002,7 @@ struct_field Draw.texture_index offset=288 size=96
 struct_field Draw.material_rows offset=384 size=4
 struct_field Draw.relief offset=388 size=16
 struct_field Draw.tangents offset=408 size=8
+struct_field Draw.mask_colors offset=416 size=8
 struct SkinnedVertex size=24 stride=24
 struct_field SkinnedVertex.position offset=0 size=12
 struct_field SkinnedVertex.normal offset=12 size=12
@@ -1066,7 +1075,7 @@ struct_field Instance.pose_t offset=156 size=4
 struct_field Instance.morph offset=160 size=4
 struct_field Instance.lightmap offset=164 size=16
 struct_field Instance.mat_anim offset=180 size=4
-struct Draw size=416 stride=416
+struct Draw size=424 stride=424
 struct_field Draw.positions offset=0 size=8
 struct_field Draw.normals offset=8 size=8
 struct_field Draw.uvs offset=16 size=8
@@ -1090,6 +1099,7 @@ struct_field Draw.texture_index offset=288 size=96
 struct_field Draw.material_rows offset=384 size=4
 struct_field Draw.relief offset=388 size=16
 struct_field Draw.tangents offset=408 size=8
+struct_field Draw.mask_colors offset=416 size=8
 struct SkinnedVertex size=24 stride=24
 struct_field SkinnedVertex.position offset=0 size=12
 struct_field SkinnedVertex.normal offset=12 size=12

@@ -118,6 +118,8 @@ struct GpuLayer
 	int metallic_roughness_texture;
 	// The relief, read by `parallax_uv` in the generated body.
 	int height_texture;
+	// Optional linear grayscale detail breakup map (`detailTexture`).
+	int detail_texture;
 	float metallic;
 	float roughness;
 	// The extension's own bump pair, kept apart rather than multiplied together
@@ -125,6 +127,11 @@ struct GpuLayer
 	// the two numbers the file had.
 	float bump_strength;
 	float bump_distance;
+	float height_blend;
+	float height_offset;
+	float detail_strength;
+	float[2] detail_uv_scale;
+	float[2] detail_uv_offset;
 	// This layer's `KHR_texture_transform`, **relative to the base material's** —
 	// `relative_uv` has why, and it is the whole of why a layer tiles right on a
 	// material that already tiles. Scale 1 offset 0 for a layer that states none.
@@ -133,6 +140,8 @@ struct GpuLayer
 	// Optional KHR_texture_transform on `mask.texture` (scale 1, offset 0 when absent).
 	float[2] mask_uv_scale;
 	float[2] mask_uv_offset;
+	// Optional vertex-color attribute name when `mask_source == VERTEX_COLOR` (owned; empty = COLOR_0).
+	String mask_attribute;
 	// The extension's `LayerBlendMode` and `LayerMaskChannel` ordinals, passed
 	// through to the JS side as numbers and turned into names there. Kept as the
 	// enum's own numbering rather than re-spelled, so the two ends cannot drift.
@@ -285,6 +294,8 @@ struct GpuMesh
 	// shading here has a use for it. `layers.js` is what asked for it: the
 	// extension lets a layer take its mask from a colour attribute.
 	vk::Memory colors;
+	// glTF's COLOR_1 dedicated vertex-mask stream (`FLAG_HAS_MASK_COLORS`).
+	vk::Memory mask_colors;
 	// glTF's TANGENT, as float4 per vertex (xyz direction, w handedness) whatever
 	// width the file stored it at. Uploaded only for a file that carries the
 	// attribute; `FLAG_HAS_TANGENTS` is what tells the shader it is there.
@@ -314,6 +325,7 @@ struct GpuMesh
 	bool has_normals;
 	bool has_uvs;
 	bool has_colors;
+	bool has_mask_colors;
 	bool has_tangents;
 	// The uvs are a glTF's, whose v runs down the image, rather than a generated
 	// shape's, whose v runs up — `FLAG_UV_V_DOWN`, read by the derivative normal-map
@@ -1446,7 +1458,7 @@ fn usz Assets.geometry_bytes(&self)
 		foreach (&mesh : asset.meshes)
 		{
 			total += (usz)(mesh.positions.size + mesh.normals.size + mesh.uvs.size);
-			total += (usz)(mesh.colors.size + mesh.tangents.size + mesh.joints.size + mesh.weights.size);
+			total += (usz)(mesh.colors.size + mesh.mask_colors.size + mesh.tangents.size + mesh.joints.size + mesh.weights.size);
 			total += (usz)mesh.indices.size;
 			total += (usz)mesh.clusters.size;
 			total += Vec3::size * mesh.hull_positions.len;
@@ -2329,6 +2341,7 @@ fn UnloadReport Assets.unload_unused(&self, Gpu* gpu)
 			mesh.has_normals = false;
 			mesh.has_uvs = false;
 			mesh.has_colors = false;
+			mesh.has_mask_colors = false;
 			mesh.has_tangents = false;
 			mesh.has_skin = false;
 			mesh.colors_are_mask = false;
@@ -4394,7 +4407,18 @@ fn GpuMesh? Assets.upload_primitive(
 			// the attribute; a stack whose layers are all gone still had them when
 			// the artist painted, and drawing that mesh's mask as a tint is the
 			// rainbow `FLAG_COLORS_ARE_MASK` exists to stop.
-			out.colors_are_mask = material.layers_ext.present;
+			bool any_layer_color0 = false;
+			bool any_layer_color1 = false;
+			if (material.layers_ext.present)
+			{
+				foreach (l : material.layers_ext.layers)
+				{
+					if (l.mask.source != gltf::LayerMaskSource.VERTEX_COLOR) continue;
+					if (l.mask.attribute == "COLOR_1") { any_layer_color1 = true; }
+					else { any_layer_color0 = true; }
+				}
+			}
+			out.colors_are_mask = material.layers_ext.present && (!(out.has_mask_colors || any_layer_color1) || any_layer_color0);
 			if (out.has_uvs)
 			{
 				out.texture = self.load_material_texture(gpu, stream, images, material.baseColorTexture)!;
@@ -4631,7 +4655,8 @@ fn bool read_primitive_streams(gltf::GltfStream* stream, gltf::Primitive primiti
 	{
 		out.uvs.push(uv);
 	};
-	read_colors(stream, primitive, &out.colors);
+	read_color_attribute(stream, primitive, "COLOR_0", &out.colors);
+	read_color_attribute(stream, primitive, "COLOR_1", &out.mask_colors);
 	read_tangents(stream, primitive, &out.tangents);
 	stream.@each_joint(primitive, 0 ; ushort[<4>] j, sz i)
 	{
@@ -4838,7 +4863,12 @@ fn void sort_influences(uint[4][] joints, Vec4[] weights)
 *>
 fn void read_colors(gltf::GltfStream* stream, gltf::Primitive primitive, List{Vec4}* out)
 {
-	sz? attr = primitive.attributes.get("COLOR_0");
+	read_color_attribute(stream, primitive, "COLOR_0", out);
+}
+
+fn void read_color_attribute(gltf::GltfStream* stream, gltf::Primitive primitive, String attr_name, List{Vec4}* out)
+{
+	sz? attr = primitive.attributes.get(attr_name);
 	if (catch attr) return;
 	if (attr < 0 || attr >= stream.gltf.accessors.len()) return;
 
@@ -5216,6 +5246,8 @@ fn void? Assets.load_material_layers(
 			.uv_offset = uv.offset,
 			.mask_uv_scale = { 1, 1 },
 			.mask_uv_offset = { 0, 0 },
+			.detail_uv_scale = { 1, 1 },
+			.detail_uv_offset = { 0, 0 },
 			.base_color = {
 				source.baseColorFactor.x,
 				source.baseColorFactor.y,
@@ -5229,10 +5261,14 @@ fn void? Assets.load_material_layers(
 			.mask_texture = -1,
 			.metallic_roughness_texture = -1,
 			.height_texture = -1,
+			.detail_texture = -1,
 			.metallic = source.metallicFactor,
 			.roughness = source.roughnessFactor,
 			.bump_strength = source.bump.strength,
 			.bump_distance = source.bump.distance,
+			.height_blend = source.height_blend,
+			.height_offset = source.height_offset,
+			.detail_strength = source.detail_strength,
 			.blend_mode = (uint)source.blend_mode.ordinal,
 			.mask_channel = (uint)source.mask.channel.ordinal,
 			.mask_source = (uint)source.mask.source.ordinal,
@@ -5241,6 +5277,7 @@ fn void? Assets.load_material_layers(
 			.enabled = source.enabled,
 		};
 		if (source.name.len > 0) layer.name = source.name.copy(mem);
+		if (source.mask.attribute.len > 0) layer.mask_attribute = source.mask.attribute.copy(mem);
 		out.layers.push(layer);
 		GpuLayer* stored = &out.layers[out.layers.len() - 1];
 
@@ -5257,6 +5294,17 @@ fn void? Assets.load_material_layers(
 			stored.height_texture = self.load_material_texture(
 				gpu, stream, images, source.heightTexture, ColorSpace.LINEAR
 			)!;
+			stored.detail_texture = self.load_material_texture(
+				gpu, stream, images, source.detailTexture, ColorSpace.LINEAR
+			)!;
+			if (stored.detail_texture >= 0)
+			{
+				if (source.detailTexture.scale.x != 0.0f || source.detailTexture.scale.y != 0.0f)
+				{
+					stored.detail_uv_scale = { source.detailTexture.scale.x, source.detailTexture.scale.y };
+				}
+				stored.detail_uv_offset = { source.detailTexture.offset.x, source.detailTexture.offset.y };
+			}
 			if (source.mask.source == gltf::LayerMaskSource.TEXTURE)
 			{
 				stored.mask_texture = self.load_material_texture(
@@ -5358,6 +5406,7 @@ fn void GpuMesh.free_layers(&self)
 	foreach (layer : self.layers.layers)
 	{
 		if (layer.name.len > 0) layer.name.free(mem);
+		if (layer.mask_attribute.len > 0) layer.mask_attribute.free(mem);
 	}
 	self.layers.layers.free();
 	// Zeroed rather than left holding a freed list, so `present` is false and a
@@ -5504,6 +5553,7 @@ fn void GpuMesh.release_layers(&self, Assets* assets, Gpu* gpu)
 		assets.release_texture(gpu, layer.mask_texture);
 		assets.release_texture(gpu, layer.metallic_roughness_texture);
 		assets.release_texture(gpu, layer.height_texture);
+		assets.release_texture(gpu, layer.detail_texture);
 	}
 	self.free_layers();
 }
@@ -6354,6 +6404,7 @@ fn void GpuMesh.release_device(&self, Gpu* gpu)
 		gpu.retire_memory(self.uvs);
 		gpu.retire_memory(self.lightmap_uvs);
 		gpu.retire_memory(self.colors);
+		gpu.retire_memory(self.mask_colors);
 		gpu.retire_memory(self.tangents);
 		gpu.retire_memory(self.joints);
 		gpu.retire_memory(self.weights);
@@ -6370,6 +6421,7 @@ fn void GpuMesh.release_device(&self, Gpu* gpu)
 	self.lightmap_uvs = { };
 	self.lightmap_generated = false;
 	self.colors = { };
+	self.mask_colors = { };
 	self.tangents = { };
 	self.joints = { };
 	self.weights = { };

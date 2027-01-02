@@ -346,11 +346,14 @@ export class MeshRef {
 				bump: { strength: bumpStrength, distance: bumpDistance },
 			}),
 			layers: rows.map(({
-				name, enabled, blendMode: blend, maskSource, maskChannel: channel, invert, opacity,
+				name, enabled, blendMode: blend, maskSource, maskChannel: channel, maskAttribute, invert, opacity,
 				baseColor: [r, g, b, a], emissiveFactor: [er, eg, eb],
 				texture: map, normalTexture: normal, emissiveTexture: emissive, maskTexture,
 				metallic: metalness, roughness, metallicRoughnessTexture: metallicRoughness,
-				heightTexture: layerHeight, bumpStrength: layerBumpStrength, bumpDistance: layerBumpDistance,
+				heightTexture: layerHeight, detailTexture: layerDetail,
+				bumpStrength: layerBumpStrength, bumpDistance: layerBumpDistance,
+				heightBlend, heightOffset, detailStrength,
+				detailUvScale: [detailUvScaleU, detailUvScaleV], detailUvOffset: [detailUvOffsetU, detailUvOffsetV],
 				uvScale: [uvScaleU, uvScaleV], uvOffset: [uvOffsetU, uvOffsetV],
 				maskUvScale: [maskUvScaleU, maskUvScaleV], maskUvOffset: [maskUvOffsetU, maskUvOffsetV],
 			}) => ({
@@ -363,6 +366,7 @@ export class MeshRef {
 				// what it is, rather than as a shape this side had to invent.
 				mask: maskSource === MASK_NONE ? null : CHANNEL_BY_ORDINAL[channel] ?? 'r',
 				maskSource: maskSource === MASK_VERTEX_COLOR ? 'vertexColor' : 'texture',
+				...(maskAttribute ? { maskAttribute } : {}),
 				maskTexture: layerTexture(maskTexture),
 				invert,
 				// The extension carries a layer's alpha in baseColorFactor.a and its
@@ -401,6 +405,14 @@ export class MeshRef {
 				...(layerHeight === null ? {} : {
 					height: layerTexture(layerHeight),
 					bump: { strength: layerBumpStrength, distance: layerBumpDistance },
+				}),
+				...(heightBlend === 0 ? {} : { heightBlend }),
+				...(heightOffset === 0 ? {} : { heightOffset }),
+				...(layerDetail === null ? {} : { detailTexture: layerTexture(layerDetail) }),
+				...(detailStrength === 0 ? {} : { detailStrength }),
+				...(detailUvScaleU === 1 && detailUvScaleV === 1 && detailUvOffsetU === 0 && detailUvOffsetV === 0 ? {} : {
+					detailUvScale: [detailUvScaleU, detailUvScaleV],
+					detailUvOffset: [detailUvOffsetU, detailUvOffsetV],
 				}),
 				// This layer's `KHR_texture_transform`, **as the step from the base
 				// material's** rather than as the file's own numbers — which is what
@@ -590,7 +602,7 @@ function stackTextures(stack) {
 	const all = [stack.mask, stack.height];
 	for (const layer of stack.layers) {
 		all.push(layer.map, layer.normal, layer.emissive, layer.maskTexture,
-			layer.metallicRoughness, layer.height);
+			layer.metallicRoughness, layer.height, layer.detailTexture);
 	}
 	return all.filter((texture) => texture instanceof Texture);
 }

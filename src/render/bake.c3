@@ -362,6 +362,7 @@ fn DrawRecord bake_draw_record(MeshPass* pass, GpuMesh* mesh, Material* material
 	uint flags = (mesh.has_normals ? FLAG_HAS_NORMALS : 0)
 		| FLAG_HAS_UVS
 		| (mesh.has_colors ? FLAG_HAS_COLORS : 0)
+		| (mesh.has_mask_colors ? FLAG_HAS_MASK_COLORS : 0)
 		| (mesh.has_tangents ? FLAG_HAS_TANGENTS : 0)
 		| ((mesh.colors_are_mask || material.replace_base_color) ? FLAG_COLORS_ARE_MASK : 0)
 		| (mesh.uv_v_down ? FLAG_UV_V_DOWN : 0)
@@ -381,6 +382,7 @@ fn DrawRecord bake_draw_record(MeshPass* pass, GpuMesh* mesh, Material* material
 		.uvs = (Vec2*)mesh.uvs.address,
 		.lightmap_uvs = (Vec2*)mesh.uvs.address,
 		.colors = (Vec4*)(mesh.has_colors ? mesh.colors.address : 0),
+		.mask_colors = (Vec4*)(mesh.has_mask_colors ? mesh.mask_colors.address : 0),
 		.tangents = (Vec4*)(mesh.has_tangents ? mesh.tangents.address : 0),
 		.joints = null,
 		.weights = null,

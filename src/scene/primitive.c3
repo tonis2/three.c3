@@ -395,6 +395,8 @@ struct GeometryBuilder
 	// layer whose mask reads a vertex colour needs the attribute written beside
 	// it, or the mask it names is one the file does not carry.
 	List{Vec4} colors;
+	// glTF's COLOR_1 dedicated layer-mask stream, allowing COLOR_0 to remain an albedo tint.
+	List{Vec4} mask_colors;
 	// glTF's TANGENT — xyz the direction along +u, w the handedness — and only
 	// ever filled by the same path as `colors`, for the same reason: a shape that
 	// three.c3 tessellates has none, and the derivative frame in the fragment
@@ -433,6 +435,7 @@ fn void GeometryBuilder.init(&self)
 	self.normals.init(mem, 256);
 	self.uvs.init(mem, 256);
 	self.colors.init(mem, 0);
+	self.mask_colors.init(mem, 0);
 	self.tangents.init(mem, 0);
 	// Sized like `colors` and for its reason: almost nothing that reaches this
 	// builder is skinned, so an unskinned shape pays a pointer per stream and no
@@ -448,6 +451,7 @@ fn void GeometryBuilder.free(&self)
 	self.normals.free();
 	self.uvs.free();
 	self.colors.free();
+	self.mask_colors.free();
 	self.tangents.free();
 	self.joints.free();
 	self.weights.free();
@@ -976,6 +980,7 @@ fn void? GpuMesh.upload_streams(&self, Gpu* gpu, GeometryBuilder* geometry)
 	self.has_normals = geometry.normals.len() == vertices;
 	self.has_uvs = geometry.uvs.len() == vertices;
 	self.has_colors = geometry.colors.len() == vertices;
+	self.has_mask_colors = geometry.mask_colors.len() == vertices;
 	self.has_tangents = geometry.tangents.len() == vertices;
 	self.has_skin = geometry.joints.len() == vertices && geometry.weights.len() == vertices;
 
@@ -984,6 +989,7 @@ fn void? GpuMesh.upload_streams(&self, Gpu* gpu, GeometryBuilder* geometry)
 	if (self.has_normals) self.normals = gpu.upload_stream(geometry.normals.entries, Vec3::size * vertices)!;
 	if (self.has_uvs) self.uvs = gpu.upload_stream(geometry.uvs.entries, Vec2::size * vertices)!;
 	if (self.has_colors) self.colors = gpu.upload_stream(geometry.colors.entries, Vec4::size * vertices)!;
+	if (self.has_mask_colors) self.mask_colors = gpu.upload_stream(geometry.mask_colors.entries, Vec4::size * vertices)!;
 	if (self.has_tangents) self.tangents = gpu.upload_stream(geometry.tangents.entries, Vec4::size * vertices)!;
 	if (self.has_skin)
 	{

@@ -205,6 +205,7 @@ fn AssetId? Assets.merge(&self, Gpu* gpu, MergeInput[] inputs, uint* failed_at)
 		// mesh carries white. Inputs with differing base colour textures cannot
 		// share one draw call and are refused.
 		bool needs_colors = false;
+		bool needs_mask_colors = false;
 		bool same_base_color = true;
 		float[4] first_base_color = { 1, 1, 1, 1 };
 		int common_texture = -1;
@@ -259,11 +260,17 @@ fn AssetId? Assets.merge(&self, Gpu* gpu, MergeInput[] inputs, uint* failed_at)
 			bool piece_has_normals = (usz)piece.normals.len() == vertices;
 			bool piece_has_uvs     = (usz)piece.uvs.len() == vertices;
 			bool piece_has_colors  = (usz)piece.colors.len() == vertices;
+			bool piece_has_masks   = (usz)piece.mask_colors.len() == vertices;
 			uint base = (uint)geometry.positions.len();
 			if (piece_has_colors && !needs_colors)
 			{
 				needs_colors = true;
 				for (uint prev = 0; prev < base; prev++) geometry.colors.push({ 1, 1, 1, 1 });
+			}
+			if (piece_has_masks && !needs_mask_colors)
+			{
+				needs_mask_colors = true;
+				for (uint prev = 0; prev < base; prev++) geometry.mask_colors.push({ 0, 0, 0, 1 });
 			}
 
 			Matrix4f nmat = normal_matrix(input.matrix);
@@ -293,6 +300,10 @@ fn AssetId? Assets.merge(&self, Gpu* gpu, MergeInput[] inputs, uint* failed_at)
 						c[2] * tint[2],
 						c[3] * tint[3],
 					});
+				}
+				if (needs_mask_colors)
+				{
+					geometry.mask_colors.push(piece_has_masks ? piece.mask_colors[(sz)v] : (Vec4){ 0, 0, 0, 1 });
 				}
 			}
 

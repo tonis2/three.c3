@@ -994,7 +994,13 @@ fn void? js_add_material_layer(
 	float bump_strength,
 	float bump_distance,
 	Vec2 uv_scale,
-	Vec2 uv_offset
+	Vec2 uv_offset,
+	String mask_attribute,
+	float height_blend,
+	float height_offset,
+	float detail_strength,
+	Vec2 detail_uv_scale,
+	Vec2 detail_uv_offset
 )
 {
 	Material* material = self.pass.material(index);
@@ -1010,9 +1016,11 @@ fn void? js_add_material_layer(
 		.params_offset = params.len > 0 ? material.uniform_offset(params) : -1,
 		.mr_binding = self.sampler_binding(material, samplers, "metallicRoughness")!,
 		.height_binding = self.sampler_binding(material, samplers, "height")!,
+		.detail_binding = self.sampler_binding(material, samplers, "detail")!,
 		.blend_mode = blend_mode,
 		.mask_source = mask_source,
 		.mask_channel = mask_channel,
+		.mask_attribute = mask_attribute,
 		.invert = invert,
 		.opacity = opacity,
 		.tint = { tint.x, tint.y, tint.z },
@@ -1021,6 +1029,11 @@ fn void? js_add_material_layer(
 		.roughness = roughness,
 		.bump_strength = bump_strength,
 		.bump_distance = bump_distance,
+		.height_blend = height_blend,
+		.height_offset = height_offset,
+		.detail_strength = detail_strength,
+		.detail_uv_scale = { detail_uv_scale.x, detail_uv_scale.y },
+		.detail_uv_offset = { detail_uv_offset.x, detail_uv_offset.y },
 		.uv_scale = { uv_scale.x, uv_scale.y },
 		.uv_offset = { uv_offset.x, uv_offset.y },
 	};

@@ -2234,6 +2234,7 @@ struct LayerRecord
 	uint blend_mode;
 	uint mask_source;
 	uint mask_channel;
+	String mask_attribute;
 	bool invert;
 	float opacity;
 	float[<4>] base_color;
@@ -2246,8 +2247,14 @@ struct LayerRecord
 	float roughness;
 	js::Value metallic_roughness_texture;
 	js::Value height_texture;
+	js::Value detail_texture;
 	float bump_strength;
 	float bump_distance;
+	float height_blend;
+	float height_offset;
+	float detail_strength;
+	float[<2>] detail_uv_scale;
+	float[<2>] detail_uv_offset;
 	float[<2>] uv_scale;
 	float[<2>] uv_offset;
 	float[<2>] mask_uv_scale;
@@ -2302,6 +2309,7 @@ fn js::Value? js_mesh_layers(JsRuntime* self, AssetId id, uint index)
 			.blend_mode = layer.blend_mode,
 			.mask_source = layer.mask_source,
 			.mask_channel = layer.mask_channel,
+			.mask_attribute = layer.mask_attribute,
 			.invert = layer.invert,
 			.opacity = layer.opacity,
 			.base_color = { layer.base_color[0], layer.base_color[1], layer.base_color[2], layer.base_color[3] },
@@ -2314,8 +2322,14 @@ fn js::Value? js_mesh_layers(JsRuntime* self, AssetId id, uint index)
 			.roughness = layer.roughness,
 			.metallic_roughness_texture = layer_texture(self, layer.metallic_roughness_texture)!,
 			.height_texture = layer_texture(self, layer.height_texture)!,
+			.detail_texture = layer_texture(self, layer.detail_texture)!,
 			.bump_strength = layer.bump_strength,
 			.bump_distance = layer.bump_distance,
+			.height_blend = layer.height_blend,
+			.height_offset = layer.height_offset,
+			.detail_strength = layer.detail_strength,
+			.detail_uv_scale = { layer.detail_uv_scale[0], layer.detail_uv_scale[1] },
+			.detail_uv_offset = { layer.detail_uv_offset[0], layer.detail_uv_offset[1] },
 			.uv_scale = { layer.uv_scale[0], layer.uv_scale[1] },
 			.uv_offset = { layer.uv_offset[0], layer.uv_offset[1] },
 			.mask_uv_scale = { layer.mask_uv_scale[0], layer.mask_uv_scale[1] },

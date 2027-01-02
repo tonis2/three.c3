@@ -597,6 +597,7 @@ struct ScriptLayer
 	// most of them.
 	uint mr_binding;
 	uint height_binding;
+	uint detail_binding;
 	// Push-block offset of the `float4` holding this layer's tint and opacity for
 	// a layer that asked to be `animated`, or -1 for one whose tint and opacity
 	// were baked into the shader as literals. `Material.layer_params` reads it.
@@ -607,6 +608,7 @@ struct ScriptLayer
 	uint blend_mode;
 	uint mask_channel;
 	uint mask_source;
+	String mask_attribute; // owned; empty = COLOR_0
 	bool invert;
 	// What the layer said about how light behaves on it, as opposed to what colour
 	// it is. Literals in the generated shader — there is no `animated` for these —
@@ -618,6 +620,11 @@ struct ScriptLayer
 	// nothing else; a file wants both, so this is where both survive.
 	float bump_strength;
 	float bump_distance;
+	float height_blend;
+	float height_offset;
+	float detail_strength;
+	float[2] detail_uv_scale;
+	float[2] detail_uv_offset;
 	float[2] uv_scale;
 	float[2] uv_offset;
 }
@@ -1027,13 +1034,18 @@ fn void Material.add_script_layer(&self, ScriptLayer layer)
 	if (!self.script_layers.present) return;
 	ScriptLayer copy = layer;
 	copy.name = layer.name.len > 0 ? layer.name.copy(mem) : "";
+	copy.mask_attribute = layer.mask_attribute.len > 0 ? layer.mask_attribute.copy(mem) : "";
 	self.script_layers.layers.push(copy);
 }
 
 fn void Material.free_script_layers(&self)
 {
 	if (!self.script_layers.present) return;
-	foreach (layer : self.script_layers.layers) if (layer.name.len > 0) layer.name.free(mem);
+	foreach (layer : self.script_layers.layers)
+	{
+		if (layer.name.len > 0) layer.name.free(mem);
+		if (layer.mask_attribute.len > 0) layer.mask_attribute.free(mem);
+	}
 	self.script_layers.layers.free();
 	self.script_layers = { };
 }

@@ -1727,6 +1727,7 @@ fn void MeshPass.build_draw_records(&self, uint slot)
 			.uvs = (Vec2*)(mesh.has_uvs ? mesh.uvs.address : 0),
 			.lightmap_uvs = (Vec2*)(mesh.lightmap_generated ? mesh.lightmap_uvs.address : mesh.uvs.address),
 			.colors = (Vec4*)(mesh.has_colors ? mesh.colors.address : 0),
+			.mask_colors = (Vec4*)(mesh.has_mask_colors ? mesh.mask_colors.address : 0),
 			.tangents = (Vec4*)(tangents ? mesh.tangents.address : 0),
 			.joints = (uint[<4>]*)(skinned ? mesh.joints.address : 0),
 			.weights = (Vec4*)(skinned ? mesh.weights.address : 0),
@@ -1741,7 +1742,8 @@ fn void MeshPass.build_draw_records(&self, uint slot)
 			.flags = ((mesh.has_normals || soft) ? FLAG_HAS_NORMALS
 				: 0) | (mesh.has_uvs ? FLAG_HAS_UVS
 					: 0) | (mesh.has_colors ? FLAG_HAS_COLORS
-						: 0) | (tangents ? FLAG_HAS_TANGENTS
+						: 0) | (mesh.has_mask_colors ? FLAG_HAS_MASK_COLORS
+							: 0) | (tangents ? FLAG_HAS_TANGENTS
 						: 0) | (mesh.uv_v_down ? FLAG_UV_V_DOWN
 						: 0) // What the file said that stream means: a mask the artist painted, or a
 						// material replacing the mesh's base colour (e.g. a baked albedo texture),

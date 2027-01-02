@@ -34,6 +34,7 @@ const uint FLAG_HAS_COLORS = 4;
 const uint FLAG_HAS_SKIN = 8;
 const uint FLAG_PRESKINNED = 16;
 const uint FLAG_HAS_TANGENTS = 4096;
+const uint FLAG_HAS_MASK_COLORS = 32768;
 
 const uint POSE_LIVE = 0x80000000;
 const uint POSE_MASK = 0x7fffffff;

@@ -113,10 +113,12 @@ const CHANNELS = { r: 'r', g: 'g', b: 'b', a: 'a' };
 // the same failure `uniformsProxy` exists to prevent, one level up.
 const LAYER_KEYS = new Set([
 	'name', 'map', 'normal', 'emissive', 'emissiveFactor', 'tint', 'opacity',
-	'blend', 'mask', 'maskSource', 'maskTexture', 'invert', 'uvScale', 'uvOffset',
+	'blend', 'mask', 'maskSource', 'maskTexture', 'maskAttribute', 'invert', 'uvScale', 'uvOffset',
 	'maskUvScale', 'maskUvOffset',
 	'enabled', 'animated', 'roughness', 'metalness', 'metallicRoughness',
-	'height', 'bump', 'uvWindow',
+	'height', 'bump', 'heightBlend', 'heightOffset',
+	'detailTexture', 'detailStrength', 'detailUvScale', 'detailUvOffset',
+	'uvWindow',
 ]);
 
 // Where a layer's weight comes from, in the extension's own two words.
@@ -342,6 +344,12 @@ function readLayer(raw, at) {
 			`${label}: maskSource is '${String(source)}' — it reads from a 'texture' or from 'vertexColor'`
 		);
 	}
+	const maskAttribute = raw.maskAttribute ?? '';
+	if (typeof maskAttribute !== 'string' || (maskAttribute !== '' && maskAttribute !== 'COLOR_0' && maskAttribute !== 'COLOR_1')) {
+		throw new TypeError(
+			`${label}: maskAttribute is '${String(maskAttribute)}' — use '', 'COLOR_0' or 'COLOR_1'`
+		);
+	}
 	const vertexMask = source === 'vertexColor';
 
 	const rawMask = raw.mask;
@@ -430,6 +438,29 @@ function readLayer(raw, at) {
 	// which is a great deal of it and is what the file says when it says nothing.
 	const height = checkTexture(raw.height, `${label}: height`);
 	const { steps: _steps, shadow: _shadow, ...bump } = readBump(raw.bump, label, false);
+	const heightBlend = raw.heightBlend ?? 0;
+	if (typeof heightBlend !== 'number' || !Number.isFinite(heightBlend) || heightBlend < 0 || heightBlend > 1) {
+		throw new TypeError(`${label}: heightBlend wants a number from 0 to 1, not ${String(raw.heightBlend)}`);
+	}
+	const heightOffset = raw.heightOffset ?? 0;
+	if (typeof heightOffset !== 'number' || !Number.isFinite(heightOffset)) {
+		throw new TypeError(`${label}: heightOffset wants a finite number, not ${String(raw.heightOffset)}`);
+	}
+	const detailTexture = checkTexture(raw.detailTexture, `${label}: detailTexture`);
+	const detailStrength = raw.detailStrength ?? (detailTexture !== null ? 0.5 : 0);
+	if (typeof detailStrength !== 'number' || !Number.isFinite(detailStrength) || detailStrength < 0 || detailStrength > 1) {
+		throw new TypeError(`${label}: detailStrength wants a number from 0 to 1, not ${String(raw.detailStrength)}`);
+	}
+	const detailUvScale = raw.detailUvScale === undefined ? [1, 1]
+		: typeof raw.detailUvScale === 'number' ? [raw.detailUvScale, raw.detailUvScale]
+		: raw.detailUvScale;
+	if (!Array.isArray(detailUvScale) || detailUvScale.length !== 2) {
+		throw new TypeError(`${label}: detailUvScale wants a number, or [u, v]`);
+	}
+	const detailUvOffset = raw.detailUvOffset ?? [0, 0];
+	if (!Array.isArray(detailUvOffset) || detailUvOffset.length !== 2) {
+		throw new TypeError(`${label}: detailUvOffset wants [u, v]`);
+	}
 
 	return {
 		at,
@@ -444,6 +475,12 @@ function readLayer(raw, at) {
 		metalness,
 		height,
 		bump,
+		heightBlend,
+		heightOffset,
+		detailTexture,
+		detailStrength,
+		detailUvScale,
+		detailUvOffset,
 		// What the shader carries: one number, because that is all it needs. The
 		// two survive separately beside it for the exporter, which writes the
 		// extension's own pair back.
@@ -453,6 +490,7 @@ function readLayer(raw, at) {
 		blend,
 		channel,
 		vertexMask,
+		maskAttribute,
 		maskTexture: own,
 		invert: raw.invert === true,
 		uvScale,
@@ -735,6 +773,21 @@ function emit(base, layers, prelude = '') {
 	// through the accessor above.
 	stats.taps++;
 	body.push(`    float3 c = ${albedo};`);
+	const usesColor1Mask = layers.some(l => l.vertexMask && l.maskAttribute === 'COLOR_1')
+		&& !layers.some(l => l.vertexMask && l.maskAttribute !== 'COLOR_1');
+	if (usesColor1Mask) {
+		body.push('    c *= s.vertex_color.rgb;');
+	}
+	const anyHeightBlend = layers.some(l => l.heightBlend > 0);
+	if (anyHeightBlend) {
+		if (base.height !== null) {
+			textures.base_height_map = base.height;
+			// Sample at `surface` so far-distance POM fade never pops height-blending.
+			body.push(`    float hb_base = ${read('base_height_map', surface)}.r;`);
+		} else {
+			body.push('    float hb_base = 0.5;');
+		}
+	}
 
 	// The core material's other three maps.
 	//
@@ -812,12 +865,15 @@ function emit(base, layers, prelude = '') {
 	const layerMasked = (l) => l.vertexMask || l.maskTexture !== null || l.channel !== null || l.animated;
 	const layerHasTaps = (l) => (
 		l.map !== null || l.normal !== null || l.emissive !== null
-		|| l.metallicRoughness !== null || (l.height !== null && l.depth !== 0)
+		|| l.metallicRoughness !== null
+		|| (l.height !== null && (l.depth !== 0 || l.heightBlend > 0))
+		|| (l.detailTexture !== null && l.detailStrength > 0)
 	);
 	const skippableCount = layers.filter(l => layerActive(l) && layerMasked(l) && layerHasTaps(l)).length;
 	const skipZeroWeight = skippableCount >= 2;
 	const needSurfaceGrad = skipZeroWeight
-		&& layers.some(l => layerActive(l) && layerMasked(l) && layerHasTaps(l) && !l.uvWindow);
+		&& layers.some(l => layerActive(l) && layerMasked(l) && layerHasTaps(l)
+			&& (!l.uvWindow || (l.detailTexture !== null && l.detailStrength > 0)));
 	if (needSurfaceGrad) {
 		body.push(`    float2 sdx = ddx(${surface});`);
 		body.push(`    float2 sdy = ddy(${surface});`);
@@ -930,28 +986,84 @@ function emit(base, layers, prelude = '') {
 			}
 		}
 
+		// Detail noise breakup strictly inside (0, 1), keeping pure 0/1 masks crisp.
+		const hasDetail = layer.detailTexture !== null && layer.detailStrength > 0;
+		if (hasDetail) {
+			const dname = `layer${i}_detail`;
+			textures[dname] = layer.detailTexture;
+			layer.samplers.detail = dname;
+			const [dsu, dsv] = layer.detailUvScale;
+			const [dou, dov] = layer.detailUvOffset;
+			let dcoord = surface;
+			if (dsu !== 1 || dsv !== 1) {
+				dcoord = `${dcoord} * float2(${num(dsu, `${layer.label}: detailUvScale[0]`)}, ${num(dsv, `${layer.label}: detailUvScale[1]`)})`;
+			}
+			if (dou !== 0 || dov !== 0) {
+				dcoord = `${dcoord} + float2(${num(dou, `${layer.label}: detailUvOffset[0]`)}, ${num(dov, `${layer.label}: detailUvOffset[1]`)})`;
+			}
+			let dgrads;
+			if (skip) {
+				if (dsu !== 1 || dsv !== 1) {
+					const dscale = `float2(${num(dsu, `${layer.label}: detailUvScale[0]`)}, ${num(dsv, `${layer.label}: detailUvScale[1]`)})`;
+					body.push(`${indent}float2 dgx${i} = sdx * ${dscale};`);
+					body.push(`${indent}float2 dgy${i} = sdy * ${dscale};`);
+					dgrads = [`dgx${i}`, `dgy${i}`];
+				} else {
+					dgrads = ['sdx', 'sdy'];
+				}
+			}
+			body.push(`${indent}float dt${i} = ${read(dname, dcoord, dgrads)}.r;`);
+			body.push(`${indent}w${i} = saturate(w${i} + (dt${i} - 0.5) * ${num(layer.detailStrength, `${layer.label}: detailStrength`)} * (1.0 - abs(2.0 * w${i} - 1.0)) * 2.0);`);
+		}
+
 		// This layer's own relief, on top of whatever the base already shifted.
 		// Local to the layer: it moves this layer's map, normal, emissive and
 		// metallic-roughness and nothing else, because that is where the extension
 		// puts a per-layer height and it is the only reading under which two layers
 		// can each have their own.
-		if (layer.height !== null && layer.depth !== 0) {
+		const sampleLayerHeight = layer.height !== null && (layer.depth !== 0 || layer.heightBlend > 0);
+		if (sampleLayerHeight) {
 			const name = `layer${i}_height`;
 			textures[name] = layer.height;
 			layer.samplers.height = name;
-			body.push(`${indent}float2 uv${i} = ${uv};`);
-			// The surface's own shift, in this layer's uv. A layer that tiles four
-			// times crosses four times as much of its image for the same metre of
-			// relief, which is the whole of the conversion — and a `frac` does not
-			// change it, so a windowed layer takes the same line.
-			const shift = su !== 1 || sv !== 1
-				? `pshift * float2(${num(su, 'uvScale[0]')}, ${num(sv, 'uvScale[1]')})`
-				: 'pshift';
-			body.push(
-				`${indent}uv${i} = parallax_step(uv${i}, ${shift}, `
-				+ `${tap(name, `uv${i}`)}.r, ${num(layer.depth, `${layer.label}: bump`)});`
-			);
-			uv = `uv${i}`;
+			if (layer.depth !== 0) {
+				body.push(`${indent}float2 uv${i} = ${uv};`);
+				const shift = su !== 1 || sv !== 1
+					? `pshift * float2(${num(su, 'uvScale[0]')}, ${num(sv, 'uvScale[1]')})`
+					: 'pshift';
+				if (layer.heightBlend > 0) {
+					body.push(`${indent}float lh${i} = ${tap(name, `uv${i}`)}.r;`);
+					body.push(
+						`${indent}uv${i} = parallax_step(uv${i}, ${shift}, lh${i}, ${num(layer.depth, `${layer.label}: bump`)});`
+					);
+				} else {
+					body.push(
+						`${indent}uv${i} = parallax_step(uv${i}, ${shift}, `
+						+ `${tap(name, `uv${i}`)}.r, ${num(layer.depth, `${layer.label}: bump`)});`
+					);
+				}
+				uv = `uv${i}`;
+			} else {
+				body.push(`${indent}float lh${i} = ${tap(name, uv)}.r;`);
+			}
+		}
+
+		if (layer.heightBlend > 0) {
+			const lhExpr = sampleLayerHeight ? `lh${i}` : (hasDetail ? `dt${i}` : '0.5');
+			const hbDepth = 0.35 + (0.04 - 0.35) * layer.heightBlend;
+			const offsetLit = num(layer.heightOffset, `${layer.label}: heightOffset`);
+			const depthLit = num(hbDepth, `${layer.label}: heightBlend`);
+			body.push(`${indent}float hb_m${i} = w${i};`);
+			body.push(`${indent}float hb_a${i} = hb_base + (1.0 - hb_m${i});`);
+			body.push(`${indent}float hb_b${i} = ${lhExpr} + ${offsetLit} + hb_m${i};`);
+			body.push(`${indent}float hb_ma${i} = max(hb_a${i}, hb_b${i}) - ${depthLit};`);
+			body.push(`${indent}float hb_wa${i} = max(hb_a${i} - hb_ma${i}, 0.0);`);
+			body.push(`${indent}float hb_wb${i} = max(hb_b${i} - hb_ma${i}, 0.0);`);
+			body.push(`${indent}float hb_w${i} = hb_wb${i} / max(hb_wa${i} + hb_wb${i}, 1.0e-5);`);
+			body.push(`${indent}hb_w${i} *= smoothstep(0.0, 0.02, hb_m${i});`);
+			body.push(`${indent}hb_w${i} = lerp(hb_w${i}, 1.0, smoothstep(0.95, 1.0, hb_m${i}));`);
+			body.push(`${indent}w${i} = hb_w${i};`);
+			body.push(`${indent}hb_base = lerp(hb_base, ${lhExpr}, w${i});`);
 		}
 
 		// This layer's own colour, before it is blended with what is below. Only
@@ -1114,11 +1226,12 @@ function emit(base, layers, prelude = '') {
 // them.
 function shedding(base, layers) {
 	const steps = [];
-	// A height with a depth of zero declares no sampler — `emit` skips it — so
-	// only the maps that actually cost a binding are on the list. Shedding one
-	// that costs nothing would spend a step and free nothing.
 	for (const layer of layers) {
-		if (layer.height === null || layer.depth === 0) continue;
+		if (layer.detailTexture === null || layer.detailStrength === 0) continue;
+		steps.push({ what: `${layer.label}: detailTexture`, drop: () => { layer.detailTexture = null; } });
+	}
+	for (const layer of layers) {
+		if (layer.height === null || (layer.depth === 0 && layer.heightBlend === 0)) continue;
 		steps.push({ what: `${layer.label}: height`, drop: () => { layer.height = null; } });
 	}
 	for (const layer of layers) {
@@ -1128,7 +1241,7 @@ function shedding(base, layers) {
 			drop: () => { layer.metallicRoughness = null; },
 		});
 	}
-	if (base.height !== null && base.depth !== 0) {
+	if (base.height !== null && (base.depth !== 0 || layers.some(l => l.heightBlend > 0))) {
 		steps.push({ what: 'the base height', drop: () => { base.height = null; } });
 	}
 	return steps;
@@ -1174,6 +1287,9 @@ class LayerView {
 
 	get height() { return this._owner.textures[this._sampler('height')]; }
 	set height(v) { this._owner.textures[this._sampler('height')] = v; }
+
+	get detailTexture() { return this._owner.textures[this._sampler('detail')]; }
+	set detailTexture(v) { this._owner.textures[this._sampler('detail')] = v; }
 
 	get metallicRoughness() { return this._owner.textures[this._sampler('metallicRoughness')]; }
 	set metallicRoughness(v) { this._owner.textures[this._sampler('metallicRoughness')] = v; }
@@ -1223,6 +1339,7 @@ class LayerView {
 			blend: this._layer.blend,
 			mask: this._layer.channel,
 			maskSource: this._layer.vertexMask ? 'vertexColor' : 'texture',
+			...(this._layer.maskAttribute ? { maskAttribute: this._layer.maskAttribute } : {}),
 			invert: this._layer.invert,
 			animated: this._layer.animated,
 			// Read back rather than settable, unlike the tint beside them. They are
@@ -1233,6 +1350,9 @@ class LayerView {
 			roughness: this._layer.roughness,
 			metalness: this._layer.metalness,
 			bump: this._layer.height !== null ? { ...this._layer.bump } : null,
+			...(this._layer.heightBlend > 0 ? { heightBlend: this._layer.heightBlend } : {}),
+			...(this._layer.heightOffset !== 0 ? { heightOffset: this._layer.heightOffset } : {}),
+			...(this._layer.detailStrength > 0 ? { detailStrength: this._layer.detailStrength } : {}),
 			samplers: { ...this._layer.samplers },
 		};
 	}
@@ -1456,6 +1576,12 @@ export class LayeredMaterial extends ShaderMaterial {
 				l.bump.distance,
 				l.uvScale[0], l.uvScale[1],
 				l.uvOffset[0], l.uvOffset[1],
+				l.maskAttribute,
+				l.heightBlend,
+				l.heightOffset,
+				l.detailStrength,
+				l.detailUvScale[0], l.detailUvScale[1],
+				l.detailUvOffset[0], l.detailUvOffset[1],
 			);
 		}
 	}

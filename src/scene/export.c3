@@ -582,6 +582,8 @@ struct ExportGeometry @local
 	int uvs;
 	// COLOR_0, or -1. Only a mesh re-read out of a file can have one.
 	int colors;
+	// COLOR_1 dedicated layer-mask stream, or -1.
+	int mask_colors;
 	int indices;
 	// JOINTS_0 and WEIGHTS_0, or -1 apiece. A rig is only reachable on the stream
 	// path — a generated shape has no joints and a hull lost them — and both have
@@ -2559,7 +2561,7 @@ fn int? Exporter.mesh_entry(&self, NodeId id, Node* node, float[4] tint, bool sh
 	uint written            = self.out.add_mesh(mesh.name);
 	ExportGeometry* streams = &self.geometry[(usz)geometry];
 
-	gltf::WriteAttribute[6] attributes;
+	gltf::WriteAttribute[7] attributes;
 	usz count = 0;
 	attributes[count++] = { .name = "POSITION", .accessor = (uint)streams.positions };
 	if (streams.normals >= 0) attributes[count++] = { .name = "NORMAL", .accessor = (uint)streams.normals };
@@ -2569,6 +2571,7 @@ fn int? Exporter.mesh_entry(&self, NodeId id, Node* node, float[4] tint, bool sh
 	// `VERTEX_COLOR` mask names — without it such a layer would come back naming
 	// something the file does not have.
 	if (streams.colors >= 0) attributes[count++] = { .name = "COLOR_0", .accessor = (uint)streams.colors };
+	if (streams.mask_colors >= 0) attributes[count++] = { .name = "COLOR_1", .accessor = (uint)streams.mask_colors };
 	// The rig, on the geometry rather than on the node: a vertex names its four
 	// joints by their position in whichever skin poses it, so the attribute is the
 	// same for every copy and every skin over one mesh. Which joints those indices
@@ -2686,6 +2689,7 @@ fn int? Exporter.geometry_for(&self, AssetId asset, uint mesh)
 		.normals = -1,
 		.uvs = -1,
 		.colors = -1,
+		.mask_colors = -1,
 		.indices = (int)self.out.add_indices(streams.indices.array_view()),
 		.joints = -1,
 		.skin_weights = -1,
@@ -2709,6 +2713,10 @@ fn int? Exporter.geometry_for(&self, AssetId asset, uint mesh)
 	if (streams.colors.len() == streams.positions.len())
 	{
 		written.colors = (int)self.out.add_vec4(streams.colors.array_view());
+	}
+	if (streams.mask_colors.len() == streams.positions.len())
+	{
+		written.mask_colors = (int)self.out.add_vec4(streams.mask_colors.array_view());
 	}
 
 	self.read_rig(asset, mesh, &written);
@@ -3515,6 +3523,10 @@ fn void Exporter.write_layers(&self, uint material, AssetId id, gltf::MaterialLa
 		written.normalTexture = self.write_layer_texture(id, layer.normalTexture);
 		written.heightTexture = self.write_layer_texture(id, layer.heightTexture);
 		written.bump = layer.bump;
+		written.height_blend = layer.height_blend;
+		written.height_offset = layer.height_offset;
+		written.detailTexture = self.write_layer_texture(id, layer.detailTexture);
+		written.detail_strength = layer.detail_strength;
 		written.emissiveFactor = layer.emissiveFactor;
 		written.emissiveTexture = self.write_layer_texture(id, layer.emissiveTexture);
 		written.subsurface = layer.subsurface;
@@ -3637,6 +3649,16 @@ fn void Exporter.write_script_layers(&self, uint material, Material* source)
 		written.heightTexture.scale = layer_map.scale;
 		written.heightTexture.offset = layer_map.offset;
 		written.bump = { .strength = layer.bump_strength, .distance = layer.bump_distance };
+		written.height_blend = layer.height_blend;
+		written.height_offset = layer.height_offset;
+		gltf::WriteTextureRef detail_tex = self.script_layer_texture(source, layer.detail_binding);
+		detail_tex.scale = { base_uv[0] * layer.detail_uv_scale[0], base_uv[1] * layer.detail_uv_scale[1] };
+		detail_tex.offset = {
+			base_uv[2] * layer.detail_uv_scale[0] + layer.detail_uv_offset[0],
+			base_uv[3] * layer.detail_uv_scale[1] + layer.detail_uv_offset[1],
+		};
+		written.detailTexture = detail_tex;
+		written.detail_strength = layer.detail_strength;
 		written.emissiveFactor = { layer.emissive_factor[0], layer.emissive_factor[1], layer.emissive_factor[2] };
 		written.blend_mode = (gltf::LayerBlendMode)layer.blend_mode;
 		written.mask = {
@@ -3650,7 +3672,7 @@ fn void Exporter.write_script_layers(&self, uint material, Material* source)
 				// back in.
 			.texture = layer.mask_binding != 0 ? self.script_layer_texture(source, layer.mask_binding)
 				: gltf::texture_ref(self.device_texture_for(shared_mask)),
-			.attribute = "",
+			.attribute = layer.mask_attribute,
 			.invert = layer.invert,
 		};
 		written.enabled = true;
